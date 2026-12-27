@@ -493,15 +493,14 @@ export async function runRehearsalJob(
   ctx: RehearsalRunContext,
 ): Promise<RehearsalRunResult> {
   const held: { lock: ContainerSetLock } = { lock: null };
-  let result: RehearsalRunResult | undefined;
   try {
-    // Await the whole job, including finish's verification and teardown, before unlocking.
-    result = await runJob(data, ctx, held);
-    return result;
+    return await runJob(data, ctx, held);
   } finally {
-    await held.lock?.release().catch((err) => {
-      if (result) throw err; // never replace the job's own error
-    });
+    try {
+      await held.lock?.release();
+    } catch {
+      // If finish didn't release the set, preserve the original error and any dirty mark.
+    }
   }
 }
 
@@ -538,7 +537,6 @@ async function runJob(
   }
   const startedAt = now().toISOString();
   let notFromEvidence: string[] = [];
-  let marked = false;
 
   const finish = async (
     state: "completed" | "failed" | "cancelled",
@@ -609,14 +607,28 @@ async function runJob(
     }
     // A send whose outcome is unknown keeps the tenant for reads: the sweeper reconciles it and
     // tears down only once nothing is in flight (or hands it to an operator).
-    if (inFlight.length === 0) {
-      await ctx
-        .teardown(id, (ended as "completed" | "failed" | "cancelled") ?? state)
-        .then(() => markRehearsalTornDown(ctx.db, orgId, id, now()))
-        .catch(() => {}); // a failed teardown leaves the tenant for T3.16's sweeper
+    if (inFlight.length > 0) {
+      await releaseSet();
+      return {
+        kind: "ran",
+        state: (ended as "completed" | "failed" | "cancelled") ?? state,
+        report,
+      };
     }
-    // Only finish confirms cleanup: catalog v1 has no container-wide fault, and the run has
-    // stopped sending. On an exception leave the mark for the sweeper or operator.
+    await ctx
+      .teardown(id, (ended as "completed" | "failed" | "cancelled") ?? state)
+      .then(() => markRehearsalTornDown(ctx.db, orgId, id, now()))
+      .catch(() => {}); // a failed teardown leaves the tenant for T3.16's sweeper
+    await releaseSet();
+    return { kind: "ran", state: (ended as "completed" | "failed" | "cancelled") ?? state, report };
+  };
+  let marked = false;
+  /**
+   * Confirmed cleanup, then the set is free. Catalog v1 sets no container-wide fault (a
+   * container-wide scenario is refused before anything is injected), so there is nothing beyond
+   * the tenant to undo, and the mark is cleared as soon as the run has stopped sending.
+   */
+  const releaseSet = async () => {
     if (marked) {
       await clearContainerSetDirty(
         ctx.db,
@@ -624,8 +636,10 @@ async function runJob(
         "runner: no container-wide fault (catalog v1)",
         now(),
       );
+      marked = false;
     }
-    return { kind: "ran", state: (ended as "completed" | "failed" | "cancelled") ?? state, report };
+    await held.lock?.release();
+    held.lock = null;
   };
 
   // The exact stored plan, as bound: never actions from a caller, never a silent revision.

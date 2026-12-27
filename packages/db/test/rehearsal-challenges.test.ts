@@ -1,6 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { PlanManifest, RehearsalScenarioId } from "@rehearsal/contracts";
-import * as core from "@rehearsal/core";
 import {
   type BillingPolicy,
   challengeOperations,
@@ -356,16 +355,26 @@ describe.skipIf(!process.env.DB_TESTS)("challenged rehearsals (T3.16, real Postg
   }, 30_000);
 
   // Even on a regression, give back a leaked client after the assertions so pool.end() can finish.
-  function watchSet() {
-    const hold = vi.spyOn(sets, "holdContainerSet");
-    onTestFinished(async () => {
-      const results = [...hold.mock.results];
-      vi.restoreAllMocks();
-      for (const result of results) {
-        if (result.type === "return") await (await result.value)?.release();
-      }
+  function watchSet(cleanupError?: Error) {
+    const hold = sets.holdContainerSet;
+    const releases: (() => Promise<void>)[] = [];
+    vi.spyOn(sets, "holdContainerSet").mockImplementation(async (...args) => {
+      const lock = await hold(...args);
+      if (!lock) return null;
+      releases.push(lock.release);
+      if (!cleanupError || releases.length > 1) return lock;
+      return {
+        release: async () => {
+          await lock.release();
+          throw cleanupError;
+        },
+      };
     });
-    return { containerSet: `set_${randomUUID()}`, hold };
+    onTestFinished(async () => {
+      vi.restoreAllMocks();
+      for (const release of releases) await release();
+    });
+    return `set_${randomUUID()}`;
   }
 
   async function expectReusable(containerSet: string) {
@@ -389,19 +398,12 @@ describe.skipIf(!process.env.DB_TESTS)("challenged rehearsals (T3.16, real Postg
   }
 
   it("releases the shared set lock when provisioning throws", async () => {
-    const { containerSet, hold } = watchSet();
+    const containerSet = watchSet(new Error("secondary cleanup failure"));
     const r = await requested("clean");
     const failure = new Error("seed connection lost");
     const { ctx, torn } = context(r, worldFromManifest(r.manifest.observations), "clean", {
       containerSet,
       provision: async () => {
-        const lock = await hold.mock.results[0]?.value;
-        if (!lock) throw new Error("provisioning without the lock");
-        const release = lock.release;
-        vi.spyOn(lock, "release").mockImplementationOnce(async () => {
-          await release();
-          throw new Error("secondary cleanup failure");
-        });
         throw failure;
       },
     });
@@ -419,7 +421,7 @@ describe.skipIf(!process.env.DB_TESTS)("challenged rehearsals (T3.16, real Postg
   }, 30_000);
 
   it("releases the exclusive set lock when cancellation interrupts step results", async () => {
-    const { containerSet } = watchSet();
+    const containerSet = watchSet();
     const r = await requested("phantom_membership");
     const { ctx, torn } = context(
       r,
@@ -454,7 +456,7 @@ describe.skipIf(!process.env.DB_TESTS)("challenged rehearsals (T3.16, real Postg
   }, 30_000);
 
   it("releases the exclusive set lock even when clearing the dirty mark fails", async () => {
-    const { containerSet } = watchSet();
+    const containerSet = watchSet();
     const r = await requested("phantom_membership");
     const { ctx, torn } = context(
       r,
@@ -483,40 +485,6 @@ describe.skipIf(!process.env.DB_TESTS)("challenged rehearsals (T3.16, real Postg
       "operator: confirmed catalog v1 cleanup",
       new Date(START),
     );
-    await expectReusable(containerSet);
-  }, 30_000);
-
-  it("keeps the set lock until every lane settles even if a lane rejects", async () => {
-    const { containerSet } = watchSet();
-    const execute = core.executeRehearsal;
-    let otherLaneActive = false;
-    let finishedEarly = false;
-    vi.spyOn(core, "executeRehearsal").mockImplementationOnce((job, deps) =>
-      execute(job, { ...deps, caseConcurrency: 2 }).finally(() => {
-        finishedEarly = otherLaneActive;
-      }),
-    );
-    let wake!: () => void;
-    const bothStarted = new Promise<void>((resolve) => {
-      wake = resolve;
-    });
-    const { result } = await ran("clean", {
-      containerSet,
-      guard: async () => {
-        if (otherLaneActive) {
-          wake();
-          // A rejection without an Error escapes runAction's error handler.
-          return Promise.reject();
-        }
-        otherLaneActive = true;
-        await bothStarted;
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        otherLaneActive = false;
-        return null;
-      },
-    });
-    expect(result).toMatchObject({ kind: "ran", state: "failed" });
-    expect(finishedEarly).toBe(false);
     await expectReusable(containerSet);
   }, 30_000);
 

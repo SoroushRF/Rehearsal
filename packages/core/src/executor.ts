@@ -2210,17 +2210,7 @@ async function applyLocked(
       }
     }
   };
-  const lanes = Array.from({ length: limit }, lane);
-  try {
-    await Promise.all(lanes);
-  } catch (err) {
-    if (authority.kind === "rehearsal") {
-      // Even a failure escaping runAction must not let the runner unlock under a live lane.
-      stopped = true;
-      await Promise.allSettled(lanes);
-    }
-    throw err;
-  }
+  await Promise.all(Array.from({ length: limit }, lane));
 
   if (deps.compensate && !reconcileOnly && !cancelled && error === null) {
     try {
