@@ -60,6 +60,14 @@ import {
 } from "./rehearsals";
 import { planVersions, rehearsalAttempts, rehearsalEvents, rehearsals } from "./schema";
 
+/**
+ * Independent cases an unchallenged rehearsal applies at once. The same number as the executor
+ * worker's default (`EXECUTOR_CASE_CONCURRENCY`), so a rehearsal puts the plan through the
+ * concurrency its apply will have. A challenged run stays at one: the order of its events is part
+ * of its evidence.
+ */
+export const REHEARSAL_LANES = 4;
+
 /** The limitation a report carries when a send was still in flight as the run ended. */
 export const IN_FLIGHT_KEPT =
   "a send's outcome was still unknown when the run ended: the tenant is kept and read again before teardown";
@@ -426,6 +434,8 @@ export interface RehearsalRunContext {
   compensate?: Compensator;
   retry?: Partial<RetryPolicy>;
   sleep?: (ms: number) => Promise<void>;
+  /** Default `REHEARSAL_LANES`. Ignored by a challenged run, which is always serial. */
+  lanes?: number;
   /**
    * T3.16, operator side: apply a resolved, allowlisted challenge to this rehearsal's tenant
    * (inject before the run, the teammate edit after a named step is rejected). The worker can't
@@ -834,6 +844,7 @@ export async function runRehearsalJob(
         compensate,
         retry: ctx.retry,
         sleep: ctx.sleep,
+        caseConcurrency: challenged ? 1 : (ctx.lanes ?? REHEARSAL_LANES),
       },
     );
   let outcome: RunOutcome;
