@@ -83,23 +83,23 @@ const PlanRow = z.tuple([z.string(), z.array(z.unknown())]);
  * the receipt has. The plan is looked up by its hash; the hash is not recomputed here.
  *
  * One statement, however many plans the org applied: three plain reads, joined here and not in SQL.
+ * Only plans with a confirmed receipt are read, so a run refused before its first write costs little.
  * Postgres can't estimate a match inside stored JSON, and on stale statistics it joined these row by
  * row, which took longer than a query per plan.
  */
 export async function changedBy(db: Db, orgId: string): Promise<Record<string, string>> {
   const { rows } = await db.execute<Record<"runs" | "receipts" | "plans", unknown[] | null>>(sql`
+    with confirmed as materialized (
+      select plan_hash, recorded_at, id, json_build_array(plan_hash, action_id, receipt->'approvalId',
+        case receipt->'providerRef'->>'vendor' when 'slack' then receipt->'providerRef'->'id' end
+      ) as fields
+      from ${stepReceipts} where org_id = ${orgId} and receipt->>'outcome' = 'confirmed'
+    )
     select (
       select json_agg(json_build_array(plan_hash, approval_id, id) order by created_at, id)
       from ${runs} where org_id = ${orgId}
     ) as runs, (
-      -- Sorted in a subquery, so the sort carries these few fields and not whole receipts.
-      select json_agg(r.fields) from (
-        select json_build_array(plan_hash, action_id, receipt->'approvalId',
-          case receipt->'providerRef'->>'vendor' when 'slack' then receipt->'providerRef'->'id' end
-        ) as fields
-        from ${stepReceipts} where org_id = ${orgId} and receipt->>'outcome' = 'confirmed'
-        order by recorded_at, id
-      ) r
+      select json_agg(fields order by recorded_at, id) from confirmed
     ) as receipts, (
       select json_agg(json_build_array(v.plan_hash, (
         select json_agg(json_build_array(a->'id', a->'kind',
@@ -110,7 +110,7 @@ export async function changedBy(db: Db, orgId: string): Promise<Record<string, s
       )))
       from ${planVersions} v
       where v.org_id = ${orgId}
-        and v.plan_hash = any(array(select plan_hash from ${runs} where org_id = ${orgId}))
+        and v.plan_hash = any(array(select distinct plan_hash from confirmed))
     ) as plans`);
   const stored = rows[0];
   const runOf = new Map<string, string>();
