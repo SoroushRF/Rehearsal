@@ -8,7 +8,12 @@ import policyV3 from "../../../scenarios/billing/policy.v3.json" with { type: "j
 import { buildApp } from "./app";
 import type { ApplyDeps } from "./apply";
 import { iamClientFromEnv } from "./iam";
-import { ensureOrgSeeded, resetIdleOrgWorlds, workerHasWork } from "./org-worlds";
+import {
+  ensureOrgReadable,
+  ensureOrgSeeded,
+  resetIdleOrgWorlds,
+  workerHasWork,
+} from "./org-worlds";
 import { similarRecallerFromEnv } from "./precedent-similar";
 import { publisherFromEnv, startPrecedentWorker } from "./precedent-sync";
 import { eraProblemInjector } from "./problems";
@@ -64,8 +69,7 @@ const tenantTokens = tenantTokenDepsFromEnv();
 const company = apply && {
   db: apply.db,
   iam,
-  ensureSeeded: (orgId: string) =>
-    withOrgWorlds(apply.db, orgId, async () => ensureOrgSeeded(orgId)),
+  ensureSeeded: (orgId: string) => ensureOrgReadable(apply.db, orgId),
 };
 // Agent Memory is optional: without it a promotion is recorded and waits, and nothing plans from it.
 const publisherFor = publisherFromEnv();

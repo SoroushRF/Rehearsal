@@ -142,6 +142,58 @@ export function ensureOrgSeeded(
   return next;
 }
 
+/** How long a read waits for someone else's hold on the org's worlds, and how often it asks. */
+const READ_WAIT_MS = 5_000;
+const READ_POLL_MS = 100;
+
+const opening = new Map<string, Promise<void>>();
+
+/**
+ * Make sure the org's worlds can be read. An org this process knows is seeded costs no lock and no
+ * database call, so reads never collide with each other or make an apply or a plan answer "busy".
+ * A seeding or reset running here is waited for. Otherwise the first read seeds under the org's
+ * lock, and reads arriving meanwhile share it. `opening` is separate from `inFlight` because
+ * `ensureOrgSeeded` runs inside the lock: joining a caller still waiting for it would deadlock.
+ */
+export function ensureOrgReadable(
+  db: Db,
+  orgId: string,
+  opts: Parameters<typeof ensureOrgSeeded>[1] = {},
+): Promise<void> {
+  const tenant = orgTenant(orgId);
+  if (inFlight.has(tenant) || seeded.has(tenant)) return ensureOrgSeeded(orgId, opts);
+  const running = opening.get(tenant);
+  if (running) return running;
+  const next = seedWhenFree(db, orgId, opts).finally(() => {
+    opening.delete(tenant);
+  });
+  opening.set(tenant, next);
+  return next;
+}
+
+/**
+ * Seed under the org's lock. While someone else holds it, ask again in a new transaction instead of
+ * blocking in one, so waiting never keeps a pool connection. Gives up with `OrgWorldBusy`.
+ */
+async function seedWhenFree(
+  db: Db,
+  orgId: string,
+  opts: Parameters<typeof ensureOrgSeeded>[1],
+): Promise<void> {
+  const tenant = orgTenant(orgId);
+  const deadline = Date.now() + READ_WAIT_MS;
+  for (;;) {
+    try {
+      return await withOrgWorlds(db, orgId, () => ensureOrgSeeded(orgId, opts));
+    } catch (error) {
+      if (!(error instanceof OrgWorldBusy) || Date.now() >= deadline) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, READ_POLL_MS));
+    // The holder may be this process: a reset, or a plan or problem that seeded the org first.
+    if (inFlight.has(tenant) || seeded.has(tenant)) return ensureOrgSeeded(orgId, opts);
+  }
+}
+
 /**
  * "Reset my world" (#331): put the org's worlds back to the seeded cohort, dropping every problem
  * created and every write applied there. Only Era state goes: plans, approvals, runs and receipts
