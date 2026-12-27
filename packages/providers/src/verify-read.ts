@@ -17,6 +17,8 @@ import { resolveRehearsalWorld, type WorldConfig, worldUrl } from "./worlds";
  */
 
 const MAX_PAGES = 50;
+/** Records read at once. */
+const VERIFY_READS = 8;
 
 const RefundPage = z.object({
   data: z.array(
@@ -104,32 +106,45 @@ export async function readVerifierEffects(input: {
     ? openWorld("slack", input.rehearsalId, input.worlds.slack, env)
     : undefined;
 
-  for (const action of input.manifest.actions) {
-    if (action.kind === "stripe.refund.create") {
-      reads.refunds[action.args.chargeId] ??= await readOrFail(stripe, (world) =>
-        listRefunds(world, action.args.chargeId),
+  // One read per record, however many steps name it (a note and a reply share their ticket's).
+  const jobs = new Map<string, () => Promise<void>>();
+  const readOnce = <T>(into: Record<string, T>, name: string, id: string, read: () => Promise<T>) =>
+    jobs.set(`${name}:${id}`, async () => {
+      into[id] = await read();
+    });
+  for (const { kind, args } of input.manifest.actions) {
+    if (kind === "stripe.refund.create") {
+      readOnce(reads.refunds, "refunds", args.chargeId, () =>
+        readOrFail(stripe, (world) => listRefunds(world, args.chargeId)),
       );
-    } else if (action.kind === "stripe.customer.balanceCredit") {
-      reads.credits[action.args.customerId] ??= await readOrFail(stripe, (world) =>
-        listCredits(world, action.args.customerId),
+    } else if (kind === "stripe.customer.balanceCredit") {
+      readOnce(reads.credits, "credits", args.customerId, () =>
+        readOrFail(stripe, (world) => listCredits(world, args.customerId)),
       );
-    } else if (action.kind === "zendesk.ticket.patchFields") {
-      reads.tickets[action.args.ticketId] ??= await readOrFail(zendesk, (world) =>
-        readTicket(world, action.args.ticketId),
+    } else if (kind === "zendesk.ticket.patchFields") {
+      readOnce(reads.tickets, "tickets", args.ticketId, () =>
+        readOrFail(zendesk, (world) => readTicket(world, args.ticketId)),
       );
     } else if (
-      action.kind === "zendesk.ticket.appendPrivateNote" ||
-      action.kind === "zendesk.ticket.appendPublicReply"
+      kind === "zendesk.ticket.appendPrivateNote" ||
+      kind === "zendesk.ticket.appendPublicReply"
     ) {
-      reads.comments[action.args.ticketId] ??= await readOrFail(zendesk, (world) =>
-        listComments(world, action.args.ticketId),
+      readOnce(reads.comments, "comments", args.ticketId, () =>
+        readOrFail(zendesk, (world) => listComments(world, args.ticketId)),
       );
-    } else if (action.kind === "slack.message.postSummary") {
-      reads.slack[action.args.channelId] ??= await readOrFail(slack, (world) =>
-        listSlack(world, action.args.channelId),
+    } else if (kind === "slack.message.postSummary") {
+      readOnce(reads.slack, "slack", args.channelId, () =>
+        readOrFail(slack, (world) => listSlack(world, args.channelId)),
       );
     }
   }
+  // The run has stopped sending, so the order of these reads can't change what they find.
+  const queue = jobs.values();
+  await Promise.all(
+    Array.from({ length: VERIFY_READS }, async () => {
+      for (const job of queue) await job();
+    }),
+  );
 
   const bound = resolveScenario(input.manifest, input.scenario);
   if (bound.ok) {
