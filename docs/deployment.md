@@ -7,6 +7,11 @@ for these service types. Review the actual price in Render before creating resou
 The $50 promotion is a billing credit, not a spending cap. Google model usage is billed
 separately to the planner's Google Cloud project.
 
+The web build makes one HTML file per page (`apps/web/page-html.ts`): `landing.html` for `/`,
+`replay.html` for `?replay=…` and `index.html` for the app. The API picks the file from the
+address (`pageFile` in `apps/api/src/app.ts`); with only `index.html` present, every page still
+works, just slower. The landing page is static markup, so a change to it needs a new build.
+
 ## Configuration
 
 The Blueprint is generated from `infra/render/blueprint.mjs`:
@@ -19,11 +24,6 @@ JSON is valid YAML. Never edit the generated file directly. Auto-deploys and pre
 are off so simulator restarts and extra deployments are deliberate. Each role has its
 own explicit environment; never attach an operator or model-key environment group to
 all services. Postgres rejects external connections.
-
-The web build makes one HTML file per page (`apps/web/page-html.ts`): `landing.html` for `/`,
-`replay.html` for `?replay=…` and `index.html` for the app. The API picks the file from the
-address (`pageFile` in `apps/api/src/app.ts`); with only `index.html` present, every page still
-works, just slower. The landing page is static markup, so a change to it needs a new build.
 
 1. Create a Blueprint from this repository and select the reviewed deployment branch.
 2. Supply Clerk's publishable key to the API build and IAM, and its secret to IAM only.
