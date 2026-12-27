@@ -133,8 +133,9 @@ export async function startQueue(
   if (!url) throw new Error("DATABASE_URL is not set");
   const boss = new PgBoss({ connectionString: url, useListenNotify: opts.listen ?? false });
   boss.on("error", (err) => console.error("pg-boss error", err));
-  // A failed first LISTEN is only a warning: the worker keeps polling.
-  boss.on("warning", (warning) => console.warn("pg-boss warning", warning));
+  // A failed first LISTEN is only a warning: the worker keeps polling. The message alone: a
+  // warning's data can hold SQL with its values.
+  boss.on("warning", ({ message }) => console.warn("pg-boss warning", message));
   await boss.start();
   await boss.createQueue(APPLY_QUEUE, APPLY_QUEUE_OPTIONS);
   // createQueue leaves an existing queue's settings alone; apply ours either way.
@@ -179,16 +180,20 @@ export async function workQueue(
  * `timeout`), close. pg-boss's own stop closes the LISTEN connection first and waits for the server
  * to confirm. If that connection has gone silent it would wait on while the worker kept claiming,
  * so the worker stops first here, and once it has drained a stuck close gets `closeMs`, no more.
+ * It always returns within `timeout + closeMs` (Render kills the process at 180 s). A job still
+ * running then is cut off like in a crash: it is retried once it expires.
  */
 export async function stopWorker(
   boss: PgBoss,
   queue: string,
   { timeout = 120_000, closeMs = 5_000 } = {},
 ): Promise<void> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref());
   const drained = boss.offWork(queue);
   await Promise.race([
     boss.stop({ graceful: true, timeout }),
-    drained.then(() => new Promise((resolve) => setTimeout(resolve, closeMs).unref())),
+    drained.then(() => wait(closeMs)),
+    wait(timeout + closeMs),
   ]);
 }
 

@@ -177,10 +177,14 @@ describe.skipIf(!process.env.DB_TESTS)("queue wake-up (real Postgres)", () => {
     await vi.waitFor(() => expect(ran).toHaveLength(6), 10_000);
     expect([...ran].sort()).toEqual([first, bad, ...rest].sort());
     // The failed one waits out its retry delay; looking again at once didn't claim it.
-    const retry = await db.execute<{ state: string; waits: boolean }>(sql`
-      select state::text, start_after > now() as waits from pgboss.job
-      where data->>'runId' = ${bad}`);
-    expect(retry.rows).toEqual([{ state: "retry", waits: true }]);
+    // `ran` is written before the throw, so wait for the failure to be stored.
+    await vi.waitFor(async () => {
+      const retry = await db.execute<{ state: string; waits: boolean }>(sql`
+        select state::text, start_after > now() as waits from pgboss.job
+        where data->>'runId' = ${bad}`);
+      expect(retry.rows).toEqual([{ state: "retry", waits: true }]);
+    }, 3_000);
+    expect(ran).toHaveLength(6);
   }, 30_000);
 
   it("runs each job once with two workers woken together", async () => {
@@ -216,12 +220,10 @@ describe.skipIf(!process.env.DB_TESTS)("queue wake-up (real Postgres)", () => {
     });
     const boss = await queue({ listen: true });
     expect(await listeners()).toBe(0);
-    expect(warn).toHaveBeenCalledWith(
-      "pg-boss warning",
-      expect.objectContaining({
-        data: { type: "listen_notify_unavailable", error: "no LISTEN here" },
-      }),
-    );
+    // The message only: a warning's data can hold SQL with its values.
+    expect(warn.mock.calls).toEqual([
+      ["pg-boss warning", expect.stringContaining("Failed to start LISTEN/NOTIFY listener")],
+    ]);
     const ran: string[] = [];
     await workQueue(boss, APPLY_QUEUE, async ({ data }) => {
       ran.push((data as { runId: string }).runId);
@@ -231,7 +233,8 @@ describe.skipIf(!process.env.DB_TESTS)("queue wake-up (real Postgres)", () => {
     await vi.waitFor(() => expect([...ran].sort()).toEqual([...all].sort()), 15_000);
   }, 30_000);
 
-  it("claims nothing after a stop, even when closing the connections never returns", async () => {
+  /** A listening worker in the middle of one job, which ends when `finish` is called. */
+  async function busyWorker() {
     const boss = await queue({ listen: true });
     const ran: string[] = [];
     let finish = () => {};
@@ -244,6 +247,40 @@ describe.skipIf(!process.env.DB_TESTS)("queue wake-up (real Postgres)", () => {
     const [running = "", late = ""] = ids(2);
     await send(running);
     await vi.waitFor(() => expect(ran).toEqual([running]), 10_000);
+    return { boss, ran, running, late, finish: () => finish() };
+  }
+  const states = async () =>
+    (
+      await db.execute(sql`
+        select data->>'runId' as run, state::text from pgboss.job
+        where name = ${APPLY_QUEUE} order by state::text desc`)
+    ).rows;
+
+  it("waits on a stop for the running job to finish and be completed", async () => {
+    const { boss, running, finish } = await busyWorker();
+    let done = false;
+    const stopped = stopWorker(boss, APPLY_QUEUE, { closeMs: 1 }).then(() => {
+      done = true;
+    });
+    // A round trip to the database: the stop is under way and still waiting for the job.
+    expect(await states()).toEqual([{ run: running, state: "active" }]);
+    expect(done).toBe(false);
+    finish();
+    await stopped;
+    expect(await states()).toEqual([{ run: running, state: "completed" }]);
+  }, 30_000);
+
+  it("returns from a stop when neither the job nor the close ever ends", async () => {
+    const { boss, running, finish } = await busyWorker();
+    const stop = vi.spyOn(boss, "stop").mockReturnValue(new Promise<void>(() => {}));
+    await stopWorker(boss, APPLY_QUEUE, { timeout: 50, closeMs: 50 });
+    expect(await states()).toEqual([{ run: running, state: "active" }]);
+    stop.mockRestore();
+    finish();
+  }, 30_000);
+
+  it("claims nothing after a stop, even when closing the connections never returns", async () => {
+    const { boss, ran, running, late, finish } = await busyWorker();
     // A silent LISTEN connection: pg-boss waits for the server's goodbye before anything else.
     const stop = vi.spyOn(boss, "stop").mockReturnValue(new Promise<void>(() => {}));
     const stopped = stopWorker(boss, APPLY_QUEUE, { closeMs: 1 });
@@ -251,10 +288,7 @@ describe.skipIf(!process.env.DB_TESTS)("queue wake-up (real Postgres)", () => {
     finish();
     await stopped;
     expect(ran).toEqual([running]);
-    const states = await db.execute(sql`
-      select data->>'runId' as run, state::text from pgboss.job
-      where name = ${APPLY_QUEUE} order by state::text desc`);
-    expect(states.rows).toEqual([
+    expect(await states()).toEqual([
       { run: late, state: "created" },
       { run: running, state: "completed" },
     ]);
