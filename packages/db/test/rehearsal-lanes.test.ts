@@ -28,8 +28,10 @@ import {
   type RehearsalRunContext,
   RehearsalRunJournal,
   rehearsalInFlight,
+  rehearsalReportsFor,
   requestRehearsal,
   runRehearsalJob,
+  SETTLE_MS,
   schema,
   startQueue,
   sweepRehearsals,
@@ -43,6 +45,13 @@ const START = "2026-10-01T12:00:00.000Z";
 const LEASE = 10 * 60_000;
 const at = (ms: number) => new Date(Date.parse(START) + ms);
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+function signal() {
+  let resolve = () => {};
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 /** Runs ended at a random moment. Raise it to look for flakiness: `REHEARSAL_RACE_RUNS=300`. */
 const RACES = Number(process.env.REHEARSAL_RACE_RUNS ?? 12);
 
@@ -134,6 +143,30 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
     };
     return ctx;
   }
+
+  /** One pass of the sweeper over this rehearsal, reading its tenant through the worker's world. */
+  const sweep = (
+    r: Requested,
+    ctx: RehearsalRunContext,
+    now: Date,
+    teardown: () => Promise<void>,
+    leaseMs = LEASE,
+    handOffAfterMs = 60 * LEASE,
+  ) =>
+    sweepRehearsals({
+      db,
+      now,
+      leaseMs,
+      handOffAfterMs,
+      orgIds: [r.orgId],
+      readers: async () => ({ providers: ctx.providers, worlds: ctx.worlds }),
+      teardown,
+      clock: ctx.clock,
+      policies: POLICIES,
+      newId: ctx.newId,
+      versions: FIXTURE_REHEARSAL_VERSIONS,
+      evidence: "fixture",
+    });
 
   const attempts = (r: Requested) =>
     db
@@ -330,6 +363,83 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
     await pool.$client.end();
   }, 30_000);
 
+  // The reads find the first copy's effect and close its replay with it, while the replay is still
+  // on the wire. The tenant must not be reset before the replay lands.
+  it.each([
+    ["an expired lease", 1],
+    ["an expired lease", 4],
+    ["a cancel", 1],
+    ["a cancel", 4],
+  ])(
+    "after %s, %i paused replays land before the tenant is reset",
+    async (how, lanes) => {
+      const r = await requested(manyCases(lanes));
+      const world = worldFromManifest(r.manifest.observations);
+      const clock = new FakeClock(START);
+      const lost = new Set<string>();
+      const paused = signal();
+      const land = signal();
+      const landed = signal();
+      const thaw = signal();
+      let onTheWire = 0;
+      const resets: number[] = [];
+      const teardown = async () => void resets.push(onTheWire);
+      const ctx = worker(
+        r,
+        world,
+        async (request, send) => {
+          if (!request.path.includes("refunds")) return send();
+          if (!lost.has(request.body)) {
+            lost.add(request.body);
+            await send();
+            // The replays go out just before the lease expires.
+            if (lost.size === 1) clock.advance(LEASE);
+            return { kind: "unknown", error: "response lost" };
+          }
+          if (++onTheWire === lanes) paused.resolve();
+          await land.promise;
+          const result = await send();
+          if (--onTheWire === 0) landed.resolve();
+          await thaw.promise; // the worker hears nothing until the sweeper is done
+          return result;
+        },
+        { lanes, clock, teardown },
+      );
+      const run = runRehearsalJob(r.data, ctx);
+      await Promise.race([
+        paused.promise,
+        run.then(() => {
+          throw new Error("nothing was replayed");
+        }),
+      ]);
+
+      const cancel = how === "a cancel";
+      if (cancel) await cancelRehearsal(db, r.orgId, r.id, { now: at(LEASE + 1) });
+      // A cancelled run is its worker's for a lease; a short one brings the sweeper in this early.
+      const pass = (now: number) => sweep(r, ctx, at(now), teardown, cancel ? 0 : LEASE, 0);
+      expect(await pass(LEASE + 1)).toEqual({
+        expired: cancel ? [] : [r.id],
+        tornDown: [],
+        retained: [r.id],
+        handedOff: [],
+      });
+      // The journal alone would have let it go, and the report doesn't wait for the reset.
+      expect(await rehearsalInFlight(db, r.orgId, r.id)).toEqual([]);
+      expect(await rehearsalReportsFor(db, r.orgId, r.planId)).toHaveLength(1);
+      expect((await pass(LEASE + SETTLE_MS - 1)).retained).toEqual([r.id]);
+      expect(resets).toEqual([]);
+
+      land.resolve();
+      await landed.promise;
+      expect(await pass(LEASE + SETTLE_MS)).toMatchObject({ tornDown: [r.id], retained: [] });
+      expect(resets).toEqual([0]);
+      expect(world.refunds).toHaveLength(lanes);
+      thaw.resolve();
+      await run;
+    },
+    30_000,
+  );
+
   /** A report without what a second run of the same plan may differ in: its own generated ids. */
   function comparable(report: unknown, r: Requested, world: FakeWorld) {
     let text = JSON.stringify(report).replaceAll(r.id, "<rehearsal>");
@@ -439,51 +549,45 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
       const requests: string[] = [];
       // The worker and the sweeper may both reset it (a reset is idempotent). Noted here and
       // asserted below: both of them catch what a teardown throws.
-      const resets: { inFlight: number; effects: number; sends: number }[] = [];
+      const resets: { inFlight: number; onTheWire: number; effects: number; sends: number }[] = [];
+      let onTheWire = 0;
       const teardown = async () => {
-        const inFlight = (await rehearsalInFlight(db, r.orgId, r.id)).length;
-        resets.push({ inFlight, effects: world.effects.length, sends: requests.length });
+        const now = { onTheWire, effects: world.effects.length, sends: requests.length };
+        resets.push({ inFlight: (await rehearsalInFlight(db, r.orgId, r.id)).length, ...now });
       };
+      const clock = new FakeClock(START);
       const ctx = worker(
         r,
         world,
         async (request, send) => {
-          requests.push(`${request.path} ${request.body}`);
+          // Every replay goes out as the lease expires, so it is recent when the sweeper looks.
+          const bytes = `${request.path} ${request.body}`;
+          const slowest = requests.includes(bytes) ? 40 : 6;
+          if (requests.push(bytes) === 1) clock.advance(LEASE);
+          onTheWire++;
+          await pause(Math.random() * slowest);
+          const throttled = Math.random() < 0.1;
+          const result = throttled ? null : await send();
+          onTheWire--;
+          if (!result) return { kind: "rejected", status: 429, body: {}, retryable: true };
           await pause(Math.random() * 6);
-          if (Math.random() < 0.1) {
-            return { kind: "rejected", status: 429, body: {}, retryable: true };
-          }
-          const result = await send();
-          await pause(Math.random() * 6);
+          if (Math.random() < 0.2) return { kind: "unknown", error: "response lost" };
           return result;
         },
-        { teardown },
+        { teardown, clock, lanes: i % 4 < 2 ? 1 : 4 },
       );
       const run = runRehearsalJob(r.data, ctx);
       while ((await loadRehearsal(db, r.orgId, r.id))?.state !== "running") await pause(1);
       await pause(Math.random() * 90);
-      const sweep = () =>
-        sweepRehearsals({
-          db,
-          now: at(LEASE + 1),
-          leaseMs: LEASE,
-          handOffAfterMs: 60 * LEASE,
-          orgIds: [r.orgId],
-          readers: async () => ({ providers: ctx.providers, worlds: ctx.worlds }),
-          teardown,
-          clock: ctx.clock,
-          policies: POLICIES,
-          newId: ctx.newId,
-          versions: FIXTURE_REHEARSAL_VERSIONS,
-          evidence: "fixture",
-        });
-      if (i % 2 === 0) await cancelRehearsal(db, r.orgId, r.id, { now: at(1) });
-      else await sweep();
+      // A cancelled run is swept under a live worker too, with a lease of nothing.
+      const pass = (now = LEASE + 1) => sweep(r, ctx, at(now), teardown, i % 2 === 0 ? 0 : LEASE);
+      if (i % 2 === 0) await cancelRehearsal(db, r.orgId, r.id, { now: at(LEASE + 1) });
+      else await pass();
       const byTheEnd = await sent(r);
       const state = (await loadRehearsal(db, r.orgId, r.id))?.state as string;
-      if (i % 2 === 1) for (let n = 0; n < 5; n++) await sweep(); // while the worker still runs
+      for (let n = 0; n < 5; n++) await pass(); // while the worker still runs
       const result = await run;
-      await sweep();
+      await pass(LEASE + 1 + SETTLE_MS);
 
       const rows = await attempts(r);
       expect(["cancelled", "failed", "verifying", "completed"]).toContain(state);
@@ -499,6 +603,7 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
       for (const reset of resets) {
         expect(reset).toEqual({
           inFlight: 0,
+          onTheWire: 0,
           effects: world.effects.length,
           sends: requests.length,
         });
