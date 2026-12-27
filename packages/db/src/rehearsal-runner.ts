@@ -12,7 +12,6 @@ import {
   type RehearsalVerification,
   type RehearsalVersions,
   type RunEvent,
-  TERMINAL_REHEARSAL_STATES,
   type Vendor,
 } from "@rehearsal/contracts";
 import {
@@ -618,16 +617,16 @@ export async function runRehearsalJob(
     outcome: RunOutcome | null,
   ): Promise<RehearsalRunResult> => {
     const current = (await loadRehearsal(ctx.db, orgId, id))?.state;
-    if (current !== state) {
-      await transitionRehearsal(
+    const endedHere =
+      current !== state &&
+      (await transitionRehearsal(
         ctx.db,
         orgId,
         id,
         ["provisioning", "running", "verifying"],
         state,
         { now: now(), detail },
-      );
-    }
+      ));
     const ended = (await loadRehearsal(ctx.db, orgId, id))?.state;
     let report: ExecutionRehearsalReport | null = null;
     const inFlight = await rehearsalInFlight(ctx.db, orgId, id);
@@ -682,12 +681,9 @@ export async function runRehearsalJob(
     // tears down only once nothing is in flight (or hands it to an operator).
     // The same when it was ended under this worker (a cancel, an expired lease): the sweeper may have
     // closed, from its own reads, a send that is still on the wire.
-    const endedElsewhere = (TERMINAL_REHEARSAL_STATES as readonly (string | undefined)[]).includes(
-      current,
-    );
     if (
       inFlight.length > 0 ||
-      (endedElsewhere && (await rehearsalSettling(ctx.db, orgId, id, now())))
+      (!endedHere && (await rehearsalSettling(ctx.db, orgId, id, now())))
     ) {
       await releaseSet();
       return {

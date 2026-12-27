@@ -18,7 +18,7 @@ import {
 } from "@rehearsal/testkit";
 import { and, eq, sql } from "drizzle-orm";
 import type { PgBoss } from "pg-boss";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import policy from "../../../scenarios/billing/policy.v1.json" with { type: "json" };
 import {
   cancelRehearsal,
@@ -37,6 +37,7 @@ import {
   sweepRehearsals,
   transitionRehearsal,
 } from "../src";
+import * as rehearsals from "../src/rehearsals";
 import { isolatedTestDatabase } from "./isolated-db";
 import { manyCases } from "./many-cases";
 
@@ -440,7 +441,7 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
     30_000,
   );
 
-  it.each(["an expired lease", "a cancel"])(
+  it.each(["an expired lease", "a cancel", "a cancel just as the worker ends the run"])(
     "after %s, a worker whose replay lost its connection leaves the reset to the sweeper",
     async (how) => {
       const r = await requested(manyCases(1));
@@ -474,14 +475,26 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
           throw new Error("nothing was replayed");
         }),
       ]);
-      const cancel = how === "a cancel";
-      if (cancel) await cancelRehearsal(db, r.orgId, r.id, { now: at(LEASE + 1) });
+      const cancel = how !== "an expired lease";
       const pass = (now: number) => sweep(r, ctx, at(now), teardown, cancel ? 0 : LEASE);
-      expect((await pass(LEASE + 1)).retained).toEqual([r.id]);
-      expect(await rehearsalInFlight(db, r.orgId, r.id)).toEqual([]);
+      const end = async () => {
+        if (cancel) await cancelRehearsal(db, r.orgId, r.id, { now: at(LEASE + 1) });
+        expect((await pass(LEASE + 1)).retained).toEqual([r.id]);
+        expect(await rehearsalInFlight(db, r.orgId, r.id)).toEqual([]);
+      };
+      if (how.includes("just as")) {
+        const transition = rehearsals.transitionRehearsal;
+        const spy = vi.spyOn(rehearsals, "transitionRehearsal");
+        onTestFinished(() => spy.mockRestore());
+        spy.mockImplementation(async (...args) => {
+          if (args[4] === "completed") await end(); // the worker has just read "verifying"
+          return transition(...args);
+        });
+      } else await end();
 
       drop.resolve();
       await run;
+      expect((await loadRehearsal(db, r.orgId, r.id))?.state).toBe(cancel ? "cancelled" : "failed");
       expect(resets).toBe(0);
       expect((await pass(LEASE + SETTLE_MS)).tornDown).toEqual([r.id]);
       expect(resets).toBe(1);
