@@ -1,7 +1,7 @@
 import type { World } from "@rehearsal/contracts";
 import { orgTenant } from "@rehearsal/core";
 import { z } from "zod";
-import { NO_REDIRECTS, REQUEST_TIMEOUT_MS, withTimeout } from "./era";
+import { NO_REDIRECTS, REQUEST_TIMEOUT_MS, readText, withTimeout } from "./era";
 import {
   REHEARSAL_URL_KEYS,
   resolveRehearsalWorld,
@@ -110,7 +110,7 @@ export function workerWorlds(
           ...NO_REDIRECTS,
         });
         if (!res.ok) throw new Error(`mint ${vendor}/${world} → ${res.status}`);
-        return MintedToken.parse(await res.json());
+        return MintedToken.parse(JSON.parse(await readText(res, signal)));
       });
     const tenant = options.orgId ? orgTenant(options.orgId) : undefined;
     return {
@@ -216,7 +216,7 @@ export function rehearsalWorkerWorlds(
         ...NO_REDIRECTS,
       });
       if (!res.ok) throw new Error(`mint ${vendor}/${config.tenant} → ${res.status}`);
-      return RehearsalMintedToken.parse(await res.json());
+      return RehearsalMintedToken.parse(JSON.parse(await readText(res, signal)));
     };
     const mint = async () => {
       const minted = await withTimeout(

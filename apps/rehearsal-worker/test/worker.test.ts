@@ -70,7 +70,12 @@ describe("a rehearsal world that stops answering", () => {
       return real(20);
     });
     // Mints answer; the worlds never do.
-    vi.spyOn(globalThis, "fetch").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_url, init) =>
+        new Promise((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        }),
+    );
     const ctx = runContext(ID, config().c);
     const { manifest } = happyPathBundle();
     for (const action of manifest.actions) {

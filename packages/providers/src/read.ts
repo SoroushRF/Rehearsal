@@ -12,7 +12,7 @@ import {
 } from "@rehearsal/contracts";
 import { type Clock, fingerprint, type ProviderPort, type WorldContext } from "@rehearsal/core";
 import { z } from "zod";
-import { eraGetJson, NO_REDIRECTS, withTimeout } from "./era";
+import { eraGetJson, NO_REDIRECTS, readText, withTimeout } from "./era";
 import type { WorldConfig } from "./worlds";
 
 /** The read half of a ProviderPort. T3 owns the write half (see write.ts). */
@@ -138,7 +138,7 @@ async function getJson(target: ReadTarget, path: string): Promise<Record<string,
             ...NO_REDIRECTS,
           });
           if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
-          return res.json();
+          return JSON.parse(await readText(res, signal));
         })
       : eraGetJson(config, path, headers, timeoutMs);
   return (await body) as Record<string, unknown>;

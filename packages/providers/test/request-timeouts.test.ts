@@ -13,8 +13,10 @@ import { createReadGuard } from "@rehearsal/core";
 import { happyPathBundle } from "@rehearsal/testkit";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  mintTenantToken,
   type ProviderReader,
   REQUEST_TIMEOUT_MS,
+  readText,
   readVerifierEffects,
   rehearsalWorkerWorlds,
   stripeReader,
@@ -36,8 +38,12 @@ let fault: { path: RegExp; kind: Fault; times: number } | null = null;
 let delayMs: (path: string) => number = () => 0;
 let answer: (path: string, params: URLSearchParams) => unknown = () => ({});
 let seen: string[] = [];
+/** Broken answers whose connection is still open. */
+const open = new Set<ServerResponse>();
 
 function broken(res: ServerResponse, kind: Fault, text: string) {
+  open.add(res);
+  res.on("close", () => open.delete(res));
   if (kind === "silent") return;
   res.writeHead(200, { "content-length": Buffer.byteLength(text) });
   res.write(text.slice(0, text.length / 2));
@@ -64,19 +70,21 @@ afterAll(async () => {
   await new Promise<void>((r) => server.close(() => r()));
 });
 
-/** Every limit asked for, in ms. Each one really fires after `LIMIT` ms, so tests don't wait 10 s. */
-const LIMIT = 300;
+/** Every limit asked for, in ms. Each one really fires after `fires` ms, so tests don't wait 10 s. */
+let fires = 300;
 let limits: number[] = [];
 beforeEach(() => {
   fault = null;
   delayMs = () => 0;
   answer = era;
   seen = [];
+  fires = 300;
+  open.clear();
   limits = [];
   const real = AbortSignal.timeout.bind(AbortSignal);
   vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
     limits.push(ms);
-    return real(LIMIT);
+    return real(fires);
   });
 });
 afterEach(() => vi.restoreAllMocks());
@@ -103,6 +111,7 @@ function era(path: string): unknown {
   if (path.endsWith("/comments.json")) return { comments: [], next_page: null };
   if (path.startsWith("/api/v2/tickets/")) return { ticket: { priority: "high", status: "open" } };
   if (path === "/v1/refunds") return { data: [], has_more: false };
+  if (path === "/token") return { access_token: "jwt", expires_in: 3600 };
   if (path.startsWith("/internal/")) {
     return {
       token: "jwt",
@@ -226,52 +235,17 @@ describe("a guard read that never finishes holds its step", () => {
     });
   });
 
-  it.each(["a guard read", "a patch's precondition read", "a reconcile read"])(
-    "still ends when garbage is collected while a body is being read: %s",
-    async (what) => {
-      // Node drops fetch's link to its signal here, so the signal alone left many of these waiting
-      // out the 300 s default.
-      setFlagsFromString("--expose_gc");
-      const collect = setInterval(runInNewContext("gc") as () => void, 10);
-      fault = { path: /./, kind: "half a body", times: 40 };
-      const target = {
-        world: "operational",
-        config: { baseUrl: base, tenant: "t", tenantToken: "jwt" },
-        authorization: "Bearer x",
-      } as const;
-      const [refund, patch] = happyPathBundle().manifest.actions as [Action, Action];
-      const read = async (): Promise<unknown> => {
-        if (what === "a guard read") return readers().zendesk.observe(ticket, WORLD);
-        if (what === "a reconcile read") {
-          return stripeWriter(target).reconcile({} as Attempt, refund, WORLD);
-        }
-        return zendeskWriter(target).preconditions?.(patch, WORLD);
-      };
-      try {
-        const settled = await Promise.allSettled(Array.from({ length: 40 }, read));
-        for (const r of settled) {
-          expect(r).toMatchObject({
-            status: "rejected",
-            reason: { message: expect.stringMatching(/^GET .*: no complete answer within 10 s$/) },
-          });
-        }
-        expect(new Set(limits)).toEqual(new Set([REQUEST_TIMEOUT_MS]));
-      } finally {
-        clearInterval(collect);
-      }
-    },
-  );
-
   it("limits each page, not the whole list: a long account on a slow network is read whole", async () => {
     const pages = 8;
-    delayMs = () => LIMIT / 3;
+    fires = 1000;
+    delayMs = () => 200;
     answer = (_path, params) => {
       const n = Number(params.get("starting_after")?.slice(3) ?? 0) + 1;
       return { data: [{ ...CHARGE, id: `ch_${n}` }], has_more: n < pages };
     };
     const started = performance.now();
     const read = await readers().stripe.query(charges, "2026-10-01T00:00:00Z", WORLD);
-    expect(performance.now() - started).toBeGreaterThan(LIMIT);
+    expect(performance.now() - started).toBeGreaterThan(fires);
     expect(read).toMatchObject({ complete: true });
     expect(read.matchingIds).toHaveLength(pages);
   });
@@ -309,6 +283,16 @@ describe("a tenant-token mint that never finishes", () => {
     expect(await token(zendesk)).toBe("jwt");
   });
 
+  it.each(FAULTS)("fails the operator's own mint too: %s", async (kind) => {
+    const world = { baseUrl: base, tenant: "t" };
+    fault = { path: /^\/token$/, kind, times: 1 };
+    await expect(mintTenantToken(world, "admin")).rejects.toThrow(
+      kind === "dropped mid-body" ? /./ : "POST /token: no complete answer within 10 s",
+    );
+    expect(limits).toEqual([REQUEST_TIMEOUT_MS]);
+    expect(await mintTenantToken(world, "admin")).toMatchObject({ token: "jwt" });
+  });
+
   const read = (reader: ProviderReader) => reader.observe(charge, WORLD);
   const bound = (clock?: { now(): Date }) => {
     const { stripe } = workerWorlds("executor", workerEnv(), { clock });
@@ -324,7 +308,8 @@ describe("a tenant-token mint that never finishes", () => {
   });
 
   it("doesn't charge a slow mint to the read that waited for it", async () => {
-    delayMs = () => LIMIT * 0.7; // each fits its own limit; together they wouldn't fit one
+    fires = 2000;
+    delayMs = () => 1200; // each fits its own limit; together they wouldn't fit one
     await expect(read(bound())).resolves.toMatchObject({ entity: charge });
   });
 
@@ -379,4 +364,90 @@ describe("a verifier read that never finishes", () => {
       }
     },
   );
+});
+
+describe("a body that never finishes, after its headers arrived and garbage was collected", () => {
+  // Node drops fetch's link to its signal here: `res.json()` alone then waits out the 300 s default.
+  // The signals fire by hand, so a slow machine can't reach the limit before the headers.
+  const target = () => ({
+    world: "operational" as const,
+    config: { baseUrl: base, tenant: "t", tenantToken: "jwt" },
+    authorization: "Bearer x",
+  });
+  const [refund, patch] = happyPathBundle().manifest.actions as [Action, Action];
+  const requests: Record<string, () => Promise<unknown> | undefined> = {
+    "a guard read": () => readers().zendesk.observe(ticket, WORLD),
+    "a native guard read": () =>
+      stripeReader({ ...target(), transport: "native", timeoutMs: REQUEST_TIMEOUT_MS }).observe(
+        charge,
+        WORLD,
+      ),
+    "a patch's precondition read": () => zendeskWriter(target()).preconditions?.(patch, WORLD),
+    "a reconcile read": () => stripeWriter(target()).reconcile({} as Attempt, refund, WORLD),
+    "a worker's mint": () => token(workerWorlds("executor", workerEnv()).stripe),
+    "the operator's mint": () => mintTenantToken(target().config, "admin"),
+  };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(Object.keys(requests))(
+    "fails and closes its connection: %s",
+    async (what) => {
+      const count = 20;
+      const controllers: AbortController[] = [];
+      vi.mocked(AbortSignal.timeout).mockImplementation(() => {
+        const controller = new AbortController();
+        controllers.push(controller);
+        return controller.signal;
+      });
+      let headers = 0;
+      const real = fetch;
+      vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+        const res = await real(...args);
+        headers++;
+        return res;
+      });
+      fault = { path: /./, kind: "half a body", times: count };
+      const settled = Promise.allSettled(Array.from({ length: count }, () => requests[what]?.()));
+
+      await vi.waitFor(() => expect(headers).toBe(count), 10_000);
+      expect(open.size).toBe(count);
+      setFlagsFromString("--expose_gc");
+      const gc = runInNewContext("gc") as () => void;
+      for (let i = 0; i < 10; i++) {
+        gc();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(open.size).toBe(count);
+
+      for (const c of controllers) c.abort(new DOMException("too slow", "TimeoutError"));
+      for (const r of await settled) {
+        expect(r).toMatchObject({
+          status: "rejected",
+          reason: { message: expect.stringMatching(/no complete answer within 10 s$/) },
+        });
+      }
+      await vi.waitFor(() => expect(open.size).toBe(0), 10_000);
+    },
+    30_000,
+  );
+
+  it("never returns the part that had arrived", async () => {
+    const controller = new AbortController();
+    const body = new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("12")) });
+    const read = readText(new Response(body), controller.signal);
+    controller.abort(new Error("too slow"));
+    await expect(read).rejects.toThrow("too slow");
+  });
+
+  it("still reads a character that arrives in two chunks", async () => {
+    const bytes = new TextEncoder().encode("é");
+    const body = new ReadableStream({
+      start(c) {
+        for (const byte of bytes) c.enqueue(Uint8Array.of(byte));
+        c.close();
+      },
+    });
+    expect(await readText(new Response(body), new AbortController().signal)).toBe("é");
+  });
 });

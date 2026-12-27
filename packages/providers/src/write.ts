@@ -18,7 +18,7 @@ import {
   type WorldContext,
 } from "@rehearsal/core";
 import { z } from "zod";
-import { eraFetch, NO_REDIRECTS, REQUEST_TIMEOUT_MS, withTimeout } from "./era";
+import { eraFetch, NO_REDIRECTS, REQUEST_TIMEOUT_MS, readText, withTimeout } from "./era";
 import type { WorldConfig } from "./worlds";
 
 /** The write half of a ProviderPort. T1 owns the read half (observe, query). */
@@ -152,7 +152,7 @@ async function readJson<T>(target: WriteTarget, path: string): Promise<T> {
       signal,
     });
     if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
-    return (await res.json()) as T;
+    return JSON.parse(await readText(res, signal)) as T;
   });
   if ((body as { livemode?: unknown } | null)?.livemode === true) {
     throw new Error(`GET ${path} answered in live mode`);
@@ -392,7 +392,7 @@ export function zendeskWriter(target: WriteTarget): ProviderWriter {
           signal,
         });
         if (!res.ok) throw new Error(`GET ticket ${ticketId} → ${res.status}`);
-        return (await res.json()) as { ticket?: { updated_at?: unknown } };
+        return JSON.parse(await readText(res, signal)) as { ticket?: { updated_at?: unknown } };
       });
       if (typeof ticket?.updated_at !== "string") throw new Error("ticket has no updated_at");
       return { updated_stamp: ticket.updated_at };
