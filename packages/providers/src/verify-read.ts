@@ -7,7 +7,7 @@ import {
   type VerifierReads,
 } from "@rehearsal/core";
 import { z } from "zod";
-import { eraFetch } from "./era";
+import { eraGetJson, REQUEST_TIMEOUT_MS } from "./era";
 import { resolveRehearsalWorld, type WorldConfig, worldUrl } from "./worlds";
 
 /**
@@ -184,13 +184,8 @@ async function readOrFail<T>(
   return read(world);
 }
 
-async function getJson(world: WorldConfig, path: string): Promise<unknown> {
-  const res = await eraFetch(world, path, {
-    headers: { authorization: "Bearer rehearsal-verify" },
-  });
-  if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
-  return res.json();
-}
+const getJson = (world: WorldConfig, path: string): Promise<unknown> =>
+  eraGetJson(world, path, { authorization: "Bearer rehearsal-verify" }, REQUEST_TIMEOUT_MS);
 
 function live(body: { livemode?: boolean }): string | null {
   return body.livemode === true ? "the provider answered in live mode" : null;

@@ -13,6 +13,45 @@ export interface EraMeta {
  */
 export const NO_REDIRECTS = { redirect: "error" } as const satisfies RequestInit;
 
+/**
+ * How long one worker request may take, from sending it to the last byte of its answer: a guard or
+ * verifier read, a write, or a token mint. Without a limit, Node's fetch waits 300 s for an answer.
+ */
+export const REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Run one request, reading its body included, and stop waiting after `timeoutMs` with an error that
+ * names it: a hold or an unverified step shows this text. The limit ends the wait itself, because
+ * the signal alone doesn't: once headers have arrived, Node can garbage-collect fetch's link to it,
+ * and a body that never finishes then outlives the timeout. Unset, there is no limit.
+ */
+export async function withTimeout<T>(
+  request: string,
+  timeoutMs: number | undefined,
+  run: (signal?: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (timeoutMs === undefined) return run();
+  const signal = AbortSignal.timeout(timeoutMs);
+  let expire = () => {};
+  const expired = new Promise<never>((_, reject) => {
+    expire = () => reject(new Error(`${request}: no complete answer within ${timeoutMs / 1000} s`));
+  });
+  signal.addEventListener("abort", expire, { once: true });
+  try {
+    return await Promise.race([run(signal), expired]);
+  } finally {
+    signal.removeEventListener("abort", expire);
+  }
+}
+
+/**
+ * The credential a request to this world carries. A plaintext tenant name only selects a tenant on
+ * an unsecured simulator; the signed token selects it everywhere. A token source that cannot
+ * produce a token throws before any request.
+ */
+const tenantToken = async (world: WorldConfig): Promise<string | undefined> =>
+  typeof world.tenantToken === "object" ? world.tenantToken.get() : world.tenantToken;
+
 /** Client-side request to a simulator world, scoped to its tenant. */
 export async function eraFetch(
   world: WorldConfig,
@@ -20,12 +59,28 @@ export async function eraFetch(
   init: RequestInit = {},
 ): Promise<Response> {
   const headers = new Headers(init.headers);
-  // A plaintext tenant name only selects a tenant on an unsecured simulator; the signed token
-  // selects it everywhere. A token source that cannot produce a token throws before any request.
-  const token =
-    typeof world.tenantToken === "object" ? await world.tenantToken.get() : world.tenantToken;
-  headers.set("X-Sim-Tenant", token ?? world.tenant);
+  headers.set("X-Sim-Tenant", (await tenantToken(world)) ?? world.tenant);
   return fetch(`${world.baseUrl}${path}`, { ...init, headers, ...NO_REDIRECTS });
+}
+
+/**
+ * GET JSON from a simulator world; throws on a non-2xx. `timeoutMs` limits the wait for the tenant
+ * token and then the request, each on its own: a slow mint leaves a healthy world its full time.
+ */
+export async function eraGetJson(
+  world: WorldConfig,
+  path: string,
+  headers: Record<string, string>,
+  timeoutMs?: number,
+): Promise<unknown> {
+  const token = await withTimeout(`tenant token for GET ${path}`, timeoutMs, () =>
+    tenantToken(world),
+  );
+  return withTimeout(`GET ${path}`, timeoutMs, async (signal) => {
+    const res = await eraFetch({ ...world, tenantToken: token }, path, { headers, signal });
+    if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
+    return res.json();
+  });
 }
 
 /**

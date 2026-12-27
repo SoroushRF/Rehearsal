@@ -12,7 +12,7 @@ import {
 } from "@rehearsal/contracts";
 import { type Clock, fingerprint, type ProviderPort, type WorldContext } from "@rehearsal/core";
 import { z } from "zod";
-import { eraFetch, NO_REDIRECTS } from "./era";
+import { eraGetJson, NO_REDIRECTS, withTimeout } from "./era";
 import type { WorldConfig } from "./worlds";
 
 /** The read half of a ProviderPort. T3 owns the write half (see write.ts). */
@@ -30,7 +30,7 @@ export interface ReadTarget {
   pageSize?: number;
   /** Stop and report `complete: false` after this many pages. */
   maxPages?: number;
-  /** Per-request timeout. Unset, a request waits as long as the world takes. */
+  /** Per-request (so per-page) timeout, body included. Unset, it waits as long as the world does. */
   timeoutMs?: number;
   /**
    * `native` reads a real Stripe test-mode account (T1.24): plain HTTPS to `config.baseUrl`, with
@@ -127,19 +127,21 @@ function assertTarget(target: ReadTarget, ctx: WorldContext) {
 }
 
 async function getJson(target: ReadTarget, path: string): Promise<Record<string, unknown>> {
-  const init: RequestInit = {
-    headers: { ...target.headers, authorization: target.authorization },
-    ...(target.timeoutMs !== undefined && { signal: AbortSignal.timeout(target.timeoutMs) }),
-  };
-  const res =
+  const { config, timeoutMs } = target;
+  const headers = { ...target.headers, authorization: target.authorization };
+  const body =
     target.transport === "native"
-      ? await (target.fetch ?? fetch)(`${target.config.baseUrl}${path}`, {
-          ...init,
-          ...NO_REDIRECTS,
+      ? withTimeout(`GET ${path}`, timeoutMs, async (signal) => {
+          const res = await (target.fetch ?? fetch)(`${config.baseUrl}${path}`, {
+            headers,
+            signal,
+            ...NO_REDIRECTS,
+          });
+          if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
+          return res.json();
         })
-      : await eraFetch(target.config, path, init);
-  if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
-  return (await res.json()) as Record<string, unknown>;
+      : eraGetJson(config, path, headers, timeoutMs);
+  return (await body) as Record<string, unknown>;
 }
 
 /**

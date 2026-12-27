@@ -14,6 +14,7 @@ import {
   REHEARSAL_CHALLENGE_ROUTE,
   REHEARSAL_PROVISION_ROUTE,
   REHEARSAL_TEARDOWN_ROUTE,
+  REQUEST_TIMEOUT_MS,
   readVerifierEffects,
   rehearsalOperatorPath,
   rehearsalWorkerViolations,
@@ -162,11 +163,11 @@ function bound(rehearsalId: string, config: RehearsalWorkerConfig) {
   const providers: Partial<Record<"stripe" | "zendesk", ProviderPort>> = {
     // Readers too: the step guard re-reads each write's evidence in this tenant first.
     stripe: withWriter(
-      stripeReader({ ...target("stripe"), clock: config.clock }),
+      stripeReader({ ...target("stripe"), clock: config.clock, timeoutMs: REQUEST_TIMEOUT_MS }),
       stripeWriter(target("stripe")),
     ),
     zendesk: withWriter(
-      zendeskReader({ ...target("zendesk"), clock: config.clock }),
+      zendeskReader({ ...target("zendesk"), clock: config.clock, timeoutMs: REQUEST_TIMEOUT_MS }),
       zendeskWriter(target("zendesk")),
     ),
   };

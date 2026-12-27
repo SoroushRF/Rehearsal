@@ -2,6 +2,7 @@ import { APPLY_QUEUE, ApplyJob, createDb, reapStuckRuns, startQueue } from "@reh
 import { iamClientViolations } from "@rehearsal/iam/boot";
 import {
   primeTokens,
+  REQUEST_TIMEOUT_MS,
   slackProviderWriter,
   stripeReader,
   stripeWriter,
@@ -78,12 +79,13 @@ function contextFor(worlds: ReturnType<typeof workerWorlds>): WorkerContext {
   return {
     db,
     providers: {
+      // A guard read that runs out of time holds its step, as any failed read does.
       stripe: withWriter(
-        stripeReader({ ...target("stripe"), clock }),
+        stripeReader({ ...target("stripe"), clock, timeoutMs: REQUEST_TIMEOUT_MS }),
         stripeWriter(target("stripe")),
       ),
       zendesk: withWriter(
-        zendeskReader({ ...target("zendesk"), clock }),
+        zendeskReader({ ...target("zendesk"), clock, timeoutMs: REQUEST_TIMEOUT_MS }),
         zendeskWriter(target("zendesk")),
       ),
       ...(slack && { slack }),
