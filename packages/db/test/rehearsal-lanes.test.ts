@@ -440,6 +440,55 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
     30_000,
   );
 
+  it.each(["an expired lease", "a cancel"])(
+    "after %s, a worker whose replay lost its connection leaves the reset to the sweeper",
+    async (how) => {
+      const r = await requested(manyCases(1));
+      const world = worldFromManifest(r.manifest.observations);
+      const clock = new FakeClock(START);
+      const replayed = signal();
+      const drop = signal();
+      let refunds = 0;
+      let resets = 0;
+      const teardown = async () => void resets++;
+      const ctx = worker(
+        r,
+        world,
+        async (request, send) => {
+          if (!request.path.includes("refunds")) return send();
+          if (++refunds === 1) {
+            await send();
+            clock.advance(LEASE);
+            return { kind: "unknown", error: "response lost" };
+          }
+          replayed.resolve();
+          await drop.promise;
+          return { kind: "unknown", error: "socket closed" }; // it may still reach the tenant
+        },
+        { clock, teardown, retry: { maxAttempts: 2 } },
+      );
+      const run = runRehearsalJob(r.data, ctx);
+      await Promise.race([
+        replayed.promise,
+        run.then(() => {
+          throw new Error("nothing was replayed");
+        }),
+      ]);
+      const cancel = how === "a cancel";
+      if (cancel) await cancelRehearsal(db, r.orgId, r.id, { now: at(LEASE + 1) });
+      const pass = (now: number) => sweep(r, ctx, at(now), teardown, cancel ? 0 : LEASE);
+      expect((await pass(LEASE + 1)).retained).toEqual([r.id]);
+      expect(await rehearsalInFlight(db, r.orgId, r.id)).toEqual([]);
+
+      drop.resolve();
+      await run;
+      expect(resets).toBe(0);
+      expect((await pass(LEASE + SETTLE_MS)).tornDown).toEqual([r.id]);
+      expect(resets).toBe(1);
+    },
+    30_000,
+  );
+
   /** A report without what a second run of the same plan may differ in: its own generated ids. */
   function comparable(report: unknown, r: Requested, world: FakeWorld) {
     let text = JSON.stringify(report).replaceAll(r.id, "<rehearsal>");

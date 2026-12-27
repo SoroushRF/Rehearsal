@@ -14,7 +14,7 @@ import {
   reconcileRehearsal,
   type WorldContext,
 } from "@rehearsal/core";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { PgBoss } from "pg-boss";
 import type { Db } from "./index";
 import { REHEARSAL_QUEUE } from "./queue";
@@ -25,6 +25,7 @@ import {
   type RehearsalRunResult,
   rehearsalInFlight,
   rehearsalReport,
+  rehearsalSettling,
   runRehearsalJob,
 } from "./rehearsal-runner";
 import { clearContainerSetDirty } from "./rehearsal-sets";
@@ -35,7 +36,7 @@ import {
   saveRehearsalReport,
   transitionRehearsal,
 } from "./rehearsals";
-import { planVersions, rehearsalAttempts, rehearsalEvents, rehearsals } from "./schema";
+import { planVersions, rehearsalEvents, rehearsals } from "./schema";
 
 /**
  * T3.16: the rehearsal worker's lifecycle around `runRehearsalJob` (decision 0013, §5):
@@ -48,15 +49,6 @@ type Ended = "completed" | "failed" | "cancelled";
 
 /** The detail on the event that hands a retained tenant to an operator. */
 export const HAND_OFF = "operator hand-off";
-
-/**
- * How long after its dispatch a send with no provider answer of its own may still reach the tenant.
- * The reads can close such a send without it having arrived: a replay is reconciled as soon as they
- * find the first copy's effect. The writers give a request up after 10 s, so 60 s (one sweep) covers
- * the request and a slow worker. What remains is a worker frozen for longer than this between
- * journaling a send and sending it: that send can arrive after the reset.
- */
-export const SETTLE_MS = 60_000;
 
 /**
  * Cancel a rehearsal that hasn't ended. A queued one is never claimed; a running one sends nothing
@@ -154,7 +146,8 @@ type Row = {
  * expired; reads back every send it left in flight, through a read-only pass in its own tenant;
  * writes the report if the worker died before it could; and resets the tenant only once nothing
  * is in flight and `SETTLE_MS` has passed since the last unanswered send. A tenant still holding an
- * unknown outcome is kept, and after `handOffAfterMs` is handed to an operator. One sweeper acts at a time; another returns at once.
+ * unknown outcome is kept, and after `handOffAfterMs` is handed to an operator. One sweeper acts at
+ * a time; another returns at once.
  */
 export async function sweepRehearsals(ctx: RehearsalSweepContext): Promise<RehearsalSweep> {
   const out: RehearsalSweep = { expired: [], tornDown: [], retained: [], handedOff: [] };
@@ -264,29 +257,12 @@ async function sweepOne(ctx: RehearsalSweepContext, row: Row, out: RehearsalSwee
     }
     return;
   }
-  if (await maySettleYet(db, orgId, id, now)) {
+  if (await rehearsalSettling(db, orgId, id, now)) {
     out.retained.push(id); // a later sweep resets it: nothing here for an operator to resolve
     return;
   }
   await ctx.teardown(id, ended);
   if (await markRehearsalTornDown(db, orgId, id, now)) out.tornDown.push(id);
-}
-
-/** Whether a send without an answer of its own is recent enough to still be on the wire. */
-async function maySettleYet(db: Db, orgId: string, id: string, now: Date) {
-  const [recent] = await db
-    .select({ id: rehearsalAttempts.id })
-    .from(rehearsalAttempts)
-    .where(
-      and(
-        eq(rehearsalAttempts.orgId, orgId),
-        eq(rehearsalAttempts.rehearsalId, id),
-        isNull(rehearsalAttempts.providerStatus),
-        gt(rehearsalAttempts.dispatchedAt, new Date(now.getTime() - SETTLE_MS)),
-      ),
-    )
-    .limit(1);
-  return recent !== undefined;
 }
 
 /** The stored rehearsal as its job (every binding is on the row) and its exact stored plan. */

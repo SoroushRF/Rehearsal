@@ -12,6 +12,7 @@ import {
   type RehearsalVerification,
   type RehearsalVersions,
   type RunEvent,
+  TERMINAL_REHEARSAL_STATES,
   type Vendor,
 } from "@rehearsal/contracts";
 import {
@@ -40,7 +41,7 @@ import {
   VERIFIER_VERSION,
   type WorldContext,
 } from "@rehearsal/core";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Db } from "./index";
 import { isLegalTransition } from "./journal";
@@ -80,6 +81,33 @@ export async function rehearsalInFlight(db: Db, orgId: string, rehearsalId: stri
     .from(rehearsalAttempts)
     .where(and(eq(rehearsalAttempts.orgId, orgId), eq(rehearsalAttempts.rehearsalId, rehearsalId)));
   return rows.filter((r) => r.state === "dispatched" || r.state === "unknown_outcome");
+}
+
+/**
+ * How long after its dispatch a send with no provider answer of its own may still reach the tenant.
+ * The reads can close such a send without it having arrived: a replay is reconciled as soon as they
+ * find the first copy's effect. The writers give a request up after 10 s, so 60 s (one sweep) covers
+ * the request and a slow worker. What remains is a worker frozen for longer than this between
+ * journaling a send and sending it (or waiting that long for the gate's lock): that send can arrive
+ * after the reset.
+ */
+export const SETTLE_MS = 60_000;
+
+/** Whether a send without an answer of its own is recent enough to still be on the wire. */
+export async function rehearsalSettling(db: Db, orgId: string, id: string, now: Date) {
+  const [recent] = await db
+    .select({ id: rehearsalAttempts.id })
+    .from(rehearsalAttempts)
+    .where(
+      and(
+        eq(rehearsalAttempts.orgId, orgId),
+        eq(rehearsalAttempts.rehearsalId, id),
+        isNull(rehearsalAttempts.providerStatus),
+        gt(rehearsalAttempts.dispatchedAt, new Date(now.getTime() - SETTLE_MS)),
+      ),
+    )
+    .limit(1);
+  return recent !== undefined;
 }
 
 /**
@@ -652,7 +680,15 @@ export async function runRehearsalJob(
     }
     // A send whose outcome is unknown keeps the tenant for reads: the sweeper reconciles it and
     // tears down only once nothing is in flight (or hands it to an operator).
-    if (inFlight.length > 0) {
+    // The same when it was ended under this worker (a cancel, an expired lease): the sweeper may have
+    // closed, from its own reads, a send that is still on the wire.
+    const endedElsewhere = (TERMINAL_REHEARSAL_STATES as readonly (string | undefined)[]).includes(
+      current,
+    );
+    if (
+      inFlight.length > 0 ||
+      (endedElsewhere && (await rehearsalSettling(ctx.db, orgId, id, now())))
+    ) {
       await releaseSet();
       return {
         kind: "ran",
