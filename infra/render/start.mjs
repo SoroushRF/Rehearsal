@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Render service references provide hostnames, not interpolated URLs. Materialize only the
 // current role's certificate/key. No shared env group or inherited operator .env is loaded.
@@ -57,7 +59,7 @@ export function deploymentEnv(role, source = process.env, writeSecret) {
   return env;
 }
 
-const packages = {
+export const packages = {
   api: "api",
   iam: "iam",
   planner: "planner-worker",
@@ -72,15 +74,57 @@ export function materializeEnv(role, source = process.env) {
     return path;
   });
 }
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+/** Where a service's bundle lives: beside `src`, ignored by git and Biome. */
+export const bundleDir = (role) => join(root, "apps", packages[role], "dist");
+export const bundleFile = (dir) => join(dir, "main.mjs");
+export const stampFile = (dir) => join(dir, "main.stamp.json");
+export const digest = (contents) => createHash("sha256").update(contents).digest("hex");
+
+/** One hash over the names and contents of the repository files a bundle was built from. */
+export function sourceHash(files) {
+  const hash = createHash("sha256");
+  for (const file of files) {
+    const contents = readFileSync(join(root, file));
+    hash.update(`${file}\0${contents.length}\0`).update(contents);
+  }
+  return hash.digest("hex");
+}
+
+/** Why the bundle must not run: absent, built from other source than this, or not what was built. */
+export function bundleProblem(dir) {
+  if (!existsSync(bundleFile(dir)) || !existsSync(stampFile(dir))) return "no bundle";
+  try {
+    const { bundle, source, files } = JSON.parse(readFileSync(stampFile(dir), "utf8"));
+    if (sourceHash(files) !== source) return "stale bundle";
+    // A truncated or empty file can still be valid JavaScript that exits 0 having started nothing.
+    return digest(readFileSync(bundleFile(dir))) === bundle ? undefined : "damaged bundle";
+  } catch {
+    return "stale bundle"; // an unreadable stamp, or a source file that is gone
+  }
+}
+
+/**
+ * The bundle the build command made, or the checked-out source through tsx when there is no bundle
+ * of exactly that source. Either way the code that runs is the deployed commit's; the source only
+ * starts slower, and says so.
+ */
+export function entryArgs(role, dir = bundleDir(role)) {
+  const problem = bundleProblem(dir);
+  if (!problem) return ["--enable-source-maps", bundleFile(dir)];
+  console.error(
+    `${role}: ${problem}, starting from source (slow). The build command must run: node infra/render/bundle.mjs ${role}`,
+  );
+  return ["--import", "tsx", `apps/${packages[role]}/src/main.ts`];
+}
+
 if (process.argv[1]?.replaceAll("\\", "/").endsWith("/infra/render/start.mjs")) {
   const role = process.argv[2];
   if (!Object.hasOwn(packages, role))
     throw new Error("expected api, iam, planner, executor or rehearsal");
   const env = materializeEnv(role);
-  const child = spawn(process.execPath, ["--import", "tsx", `apps/${packages[role]}/src/main.ts`], {
-    env,
-    stdio: "inherit",
-  });
+  const child = spawn(process.execPath, entryArgs(role), { env, stdio: "inherit" });
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
   child.on("error", (error) => {
     console.error(error.message);

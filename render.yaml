@@ -12,7 +12,7 @@
       "autoDeployTrigger": "off",
       "numInstances": 1,
       "maxShutdownDelaySeconds": 180,
-      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false && pnpm --filter @rehearsal/web build",
+      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false && pnpm --filter @rehearsal/web build && node infra/render/bundle.mjs api",
       "startCommand": "node infra/render/start.mjs api",
       "envVars": [
         {
@@ -175,7 +175,7 @@
       "autoDeployTrigger": "off",
       "numInstances": 1,
       "maxShutdownDelaySeconds": 180,
-      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false",
+      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false && node infra/render/bundle.mjs iam",
       "startCommand": "node infra/render/start.mjs iam",
       "envVars": [
         {
@@ -225,7 +225,7 @@
       "autoDeployTrigger": "off",
       "numInstances": 1,
       "maxShutdownDelaySeconds": 180,
-      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false",
+      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false && node infra/render/bundle.mjs planner",
       "startCommand": "node infra/render/start.mjs planner",
       "envVars": [
         {
@@ -327,7 +327,7 @@
       "autoDeployTrigger": "off",
       "numInstances": 1,
       "maxShutdownDelaySeconds": 180,
-      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false",
+      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false && node infra/render/bundle.mjs executor",
       "startCommand": "node infra/render/start.mjs executor",
       "envVars": [
         {
@@ -416,7 +416,7 @@
       "autoDeployTrigger": "off",
       "numInstances": 1,
       "maxShutdownDelaySeconds": 180,
-      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false",
+      "buildCommand": "corepack enable && pnpm install --frozen-lockfile --prod=false && node infra/render/bundle.mjs rehearsal",
       "startCommand": "node infra/render/start.mjs rehearsal",
       "envVars": [
         {

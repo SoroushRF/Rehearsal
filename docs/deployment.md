@@ -58,6 +58,24 @@ only that service's PEM/Google files to a private temporary directory. IAM uses 
 on port 3443; its certificate must match Render's actual private hostname. The API
 listens on port 10000. Drizzle migrations run before the API deploy starts.
 
+### Service bundles
+
+Each service's build command ends with `node infra/render/bundle.mjs <role>`. It bundles that
+service into `apps/<service>/dist/main.mjs` (ignored by git), and the launcher runs it with plain
+`node` instead of transpiling the source at every cold start. Source maps keep the TypeScript file
+and line of our own code in stack traces; a dependency's frame names its file only.
+
+The build also stamps the hash of the source, package manifests and lockfile it used, and of the
+bundle itself. The launcher checks both on every start. If the bundle is missing, was built from
+other source or is not the file that was built, it is not run: the launcher logs `no bundle`,
+`stale bundle` or `damaged bundle` and starts the current source through tsx, as before, only
+slower. Look for that line after a deploy. The live services are not linked to
+a managed Blueprint, so **add the bundle step to each one's build command in Render by hand**; until
+then they start from source.
+
+Local `pnpm dev` and `pnpm rehearsal start` never use the bundles. Migrations and the smoke below
+still run from source.
+
 ## Verification and operator actions
 
 From the API service shell, in the repository root:
