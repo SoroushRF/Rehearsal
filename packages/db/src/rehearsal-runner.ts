@@ -23,6 +23,7 @@ import {
   challengesDigest,
   planHash as computePlanHash,
   createCompensator,
+  DispatchRefused,
   executeRehearsal,
   fingerprint,
   type JournalPort,
@@ -39,7 +40,7 @@ import {
   VERIFIER_VERSION,
   type WorldContext,
 } from "@rehearsal/core";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { Db } from "./index";
 import { isLegalTransition } from "./journal";
 import { loadRegistry } from "./precedents";
@@ -57,7 +58,7 @@ import {
   saveRehearsalReport,
   transitionRehearsal,
 } from "./rehearsals";
-import { planVersions, rehearsalAttempts } from "./schema";
+import { planVersions, rehearsalAttempts, rehearsalEvents, rehearsals } from "./schema";
 
 /** The limitation a report carries when a send was still in flight as the run ended. */
 export const IN_FLIGHT_KEPT =
@@ -267,26 +268,68 @@ export class RehearsalRunJournal implements JournalPort {
     const current = this.attempts.get(attemptId);
     if (current?.state !== from) throw new Error(`attempt ${attemptId} is not in state ${from}`);
     const next = { ...current, ...patch, state: to };
-    const updated = await this.db
-      .update(rehearsalAttempts)
-      .set({
-        state: to,
-        ...(patch.providerStatus !== undefined && { providerStatus: patch.providerStatus }),
-        ...(patch.error !== undefined && { error: patch.error }),
-        ...(patch.dispatchedAt && { dispatchedAt: new Date(patch.dispatchedAt) }),
-        ...(patch.settledAt && { settledAt: new Date(patch.settledAt) }),
-      })
-      .where(
-        and(
-          eq(rehearsalAttempts.orgId, this.orgId),
-          eq(rehearsalAttempts.id, attemptId),
-          eq(rehearsalAttempts.state, from),
-        ),
-      )
-      .returning({ id: rehearsalAttempts.id });
+    const update = (db: Pick<Db, "update">) =>
+      db
+        .update(rehearsalAttempts)
+        .set({
+          state: to,
+          ...(patch.providerStatus !== undefined && { providerStatus: patch.providerStatus }),
+          ...(patch.error !== undefined && { error: patch.error }),
+          ...(patch.dispatchedAt && { dispatchedAt: new Date(patch.dispatchedAt) }),
+          ...(patch.settledAt && { settledAt: new Date(patch.settledAt) }),
+        })
+        .where(
+          and(
+            eq(rehearsalAttempts.orgId, this.orgId),
+            eq(rehearsalAttempts.id, attemptId),
+            eq(rehearsalAttempts.state, from),
+          ),
+        )
+        .returning({ id: rehearsalAttempts.id });
+    const updated = to === "dispatched" ? await this.#whileRunning(update) : await update(this.db);
     if (updated.length !== 1) throw new Error(`attempt ${attemptId} is not in state ${from}`);
     this.attempts.set(attemptId, next);
     return next;
+  }
+
+  /**
+   * `write` in one transaction with proof that the rehearsal is still running, else
+   * `DispatchRefused`. So once a rehearsal has left `running`, no attempt becomes dispatched, and
+   * whoever ended it (a cancel, the sweeper) then finds every send that can still reach the tenant.
+   *
+   * The share lock waits for `transitionRehearsal`'s `for update` on the same row, and the other
+   * way round; lanes don't wait for each other. The state is read in its own statement on purpose:
+   * it lives in `rehearsal_events`, and under READ COMMITTED only a statement that starts after the
+   * lock is granted sees the event the other side just committed. One joined statement would not.
+   */
+  async #whileRunning<T>(write: (db: Pick<Db, "update">) => Promise<T>): Promise<T> {
+    return this.db.transaction(
+      async (tx) => {
+        await tx
+          .select({ id: rehearsals.id })
+          .from(rehearsals)
+          .where(and(eq(rehearsals.orgId, this.orgId), eq(rehearsals.id, this.rehearsalId)))
+          .for("share");
+        const [last] = await tx
+          .select({ state: rehearsalEvents.state })
+          .from(rehearsalEvents)
+          .where(
+            and(
+              eq(rehearsalEvents.orgId, this.orgId),
+              eq(rehearsalEvents.rehearsalId, this.rehearsalId),
+            ),
+          )
+          .orderBy(desc(rehearsalEvents.seq))
+          .limit(1);
+        if (last?.state !== "running") {
+          throw new DispatchRefused(
+            `rehearsal ${this.rehearsalId} is ${last?.state ?? "not stored"}: nothing more is sent`,
+          );
+        }
+        return write(tx);
+      },
+      { isolationLevel: "read committed" },
+    );
   }
 
   async attemptsFor(planHash: string, actionId: string): Promise<Attempt[]> {

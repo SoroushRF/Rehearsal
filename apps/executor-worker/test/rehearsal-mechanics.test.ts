@@ -2,6 +2,7 @@ import { ExecutionRehearsalReport } from "@rehearsal/contracts";
 import {
   type BillingPolicy,
   createCompensator,
+  DispatchRefused,
   type ExecutorDeps,
   executeRehearsal,
   executeRun,
@@ -410,6 +411,117 @@ describe("shared execution mechanics, separate admission (T3.14)", () => {
     expect(patchAttempts.length).toBeGreaterThan(1); // the forward patch and its undo
     expect(patchAttempts.every((a) => a.operationKey.startsWith(`rh_${RID}_op_`))).toBe(true);
     expect(r.world.tickets.get("5531")?.priority).toBe("normal");
+  });
+});
+
+/** The journal says the run ended, after the executor's own check said it was still running. */
+describe("a dispatch the journal refuses", () => {
+  /** Refuses the send of this attempt number of an action (and, once ended, every later send). */
+  function refusing(journal: MemoryJournal, when: (actionId: string, nth: number) => boolean) {
+    const seen = new Map<string, number>();
+    let ended = false;
+    const transition = journal.transition.bind(journal);
+    journal.transition = async (id, from, to, patch) => {
+      if (to === "dispatched") {
+        const actionId = journal.attempts.get(id)?.actionId ?? "";
+        const nth = (seen.get(actionId) ?? 0) + 1;
+        seen.set(actionId, nth);
+        ended ||= when(actionId, nth);
+        if (ended) throw new DispatchRefused("rehearsal ended (injected)");
+      }
+      return transition(id, from, to, patch);
+    };
+  }
+  const types = (journal: MemoryJournal) => journal.events.map((e) => e.type);
+
+  it.each([1, 4])("is a cancel seen before that send (%i lanes)", async (caseConcurrency) => {
+    const s = setup();
+    const r = s.rehearsal();
+    r.deps.caseConcurrency = caseConcurrency;
+    refusing(r.journal, (actionId) => actionId === "patch_001");
+    const result = await r.run();
+    expect(result).toMatchObject({ state: "cancelled", error: null, refusal: null });
+    expect(types(r.journal)).not.toContain("step.error");
+    expect(types(r.journal).filter((t) => t === "run.cancelled")).toHaveLength(1);
+    expect(types(r.journal).at(-1)).toBe("run.finished");
+    // The refused step has no receipt and its attempt is still only prepared.
+    expect(result.receipts.map((x) => x.actionId)).not.toContain("patch_001");
+    const states = [...r.journal.attempts.values()].map((a) => [a.actionId, a.state]);
+    expect(states).toContainEqual(["patch_001", "prepared"]);
+    expect(r.world.effects).toHaveLength(states.filter(([, state]) => state !== "prepared").length);
+    expect(result.receipts.every((x) => x.outcome === "confirmed")).toBe(true);
+  });
+
+  it("keeps an earlier send of the step unknown when its replay is refused", async () => {
+    const s = setup();
+    const r = s.rehearsal();
+    const stripe = r.deps.providers.stripe;
+    r.deps.providers.stripe = {
+      ...stripe,
+      dispatch: async (req, ctx) => {
+        await stripe.dispatch(req, ctx);
+        return { kind: "unknown", error: "response lost (injected)" };
+      },
+    };
+    refusing(r.journal, (actionId, nth) => actionId === "refund_001" && nth === 2);
+    const result = await r.run();
+    expect(result).toMatchObject({ state: "cancelled", error: null });
+    expect(result.receipts.find((x) => x.actionId === "refund_001")).toMatchObject({
+      outcome: "unknown_outcome",
+      limitations: ["run cancelled; earlier send outcome remains unknown"],
+    });
+    expect(r.world.refunds).toHaveLength(1);
+    const states = [...r.journal.attempts.values()]
+      .filter((a) => a.actionId === "refund_001")
+      .map((a) => a.state);
+    expect(states).toEqual(["unknown_outcome", "prepared"]);
+  });
+
+  it("holds an undo as a cancel before it does, and writes nothing", async () => {
+    const run = async (end: (s: ReturnType<typeof setup>, journal: MemoryJournal) => void) => {
+      const s = setup();
+      const r = s.rehearsal();
+      const zendesk = r.deps.providers.zendesk;
+      r.deps.providers.zendesk = {
+        ...zendesk,
+        dispatch: async (req, ctx) =>
+          req.path.includes("5531") && req.body.includes('"comment"')
+            ? { kind: "rejected", status: 422, body: { error: "injected" }, retryable: false }
+            : zendesk.dispatch(req, ctx),
+      };
+      const compensate = createCompensator({
+        providers: r.deps.providers,
+        worlds: r.deps.worlds,
+        clock: r.deps.clock,
+      });
+      r.deps.compensate = async (ctx) => {
+        end(s, r.journal);
+        await compensate(ctx);
+      };
+      const result = await r.run();
+      expect(types(r.journal)).not.toContain("step.error");
+      expect(r.world.tickets.get("5531")?.priority).toBe("high");
+      return { result, undone: result.receipts.filter((x) => x.actionId === "patch_001").at(-1) };
+    };
+    const cancelled = await run((s) => s.cancelled.add(RID));
+    const refused = await run((s, journal) => {
+      refusing(journal, () => true);
+      const prepare = journal.prepareAttempt.bind(journal);
+      journal.prepareAttempt = async (attempt) => {
+        s.cancelled.add(RID); // ends between the check and the send
+        return prepare(attempt);
+      };
+    });
+    expect(cancelled.undone).toMatchObject({
+      outcome: "held",
+      holdReason: { kind: "approval_invalid" },
+    });
+    const { id: _a, ...expected } = cancelled.undone as { id: string };
+    const { id: _b, ...got } = refused.undone as { id: string };
+    expect(got).toEqual(expected);
+    expect(refused.result.state).toBe(cancelled.result.state);
+    expect(refused.result.state).toBe("cancelled");
+    expect(refused.result.error).toBeNull();
   });
 });
 

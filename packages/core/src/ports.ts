@@ -114,10 +114,25 @@ export interface SettleStep {
   receipt: Receipt;
 }
 
+/**
+ * A journal's answer to `prepared → dispatched` once the run it writes for has ended: the attempt
+ * stays prepared and must not be sent. The executor treats it as a cancel seen before that send.
+ * Only a rehearsal's journal throws it; an operational run is stopped by its cancel and its grant.
+ */
+export class DispatchRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DispatchRefused";
+  }
+}
+
 export interface JournalPort {
   /** Persist intent + exact request BEFORE dispatch. */
   prepareAttempt(attempt: Attempt): Promise<void>;
-  /** Compare-and-set transition; throws if the attempt is not in `from`. */
+  /**
+   * Compare-and-set transition; throws if the attempt is not in `from`, and may throw
+   * `DispatchRefused` on `prepared → dispatched`.
+   */
   transition(
     attemptId: string,
     from: AttemptState,

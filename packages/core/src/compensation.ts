@@ -10,7 +10,14 @@ import { topoOrder } from "./dag";
 import type { CompensationContext, CompensationResult, Compensator } from "./executor";
 import { operationKey, undoKey } from "./executor";
 import { sha256Hex } from "./hash";
-import type { Clock, DispatchResult, Preconditions, ProviderPort, WorldContext } from "./ports";
+import {
+  type Clock,
+  DispatchRefused,
+  type DispatchResult,
+  type Preconditions,
+  type ProviderPort,
+  type WorldContext,
+} from "./ports";
 import { operationMarker } from "./templates";
 
 type Patch = Extract<Action, { kind: "zendesk.ticket.patchFields" }>;
@@ -536,8 +543,8 @@ async function compensate(
         limitations: [...describe(decision), "nothing written"],
       });
     }
-    if (!(await ctx.maySend())) {
-      return record({
+    const mayNotSend = () =>
+      record({
         outcome: "held",
         holdReason: {
           kind: "approval_invalid",
@@ -547,7 +554,7 @@ async function compensate(
         observedEffect: { priority: current.priority, status: current.status },
         limitations: ["our value is still on the ticket; nothing written"],
       });
-    }
+    if (!(await ctx.maySend())) return mayNotSend();
 
     const inverse = inversePatch(action, decision.revert);
     const prepared = provider.prepare(inverse, new Map(), key, pre);
@@ -575,7 +582,14 @@ async function compensate(
       dispatchedAt: null,
       settledAt: null,
     });
-    await ctx.journal.transition(attemptId, "prepared", "dispatched", { dispatchedAt: now() });
+    try {
+      await ctx.journal.transition(attemptId, "prepared", "dispatched", { dispatchedAt: now() });
+    } catch (err) {
+      if (!(err instanceof DispatchRefused)) throw err;
+      // The run ended after the check above. Asking again records the cancel, so the run stops.
+      await ctx.maySend();
+      return mayNotSend();
+    }
     if (closeEarlier && earlier) {
       if (earlier.state === "dispatched") {
         await ctx.journal.transition(earlier.id, "dispatched", "unknown_outcome", {
