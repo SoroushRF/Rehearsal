@@ -146,22 +146,19 @@ export async function readOperationalWorld(
       timeoutMs: 10_000,
     };
   };
-  const stripe = await target(
-    resolveWorld("stripe", "operational", env, tenant),
-    "Bearer sk_test_rehearsal_overview",
-  );
-  const zendesk = await target(
-    resolveWorld("zendesk", "operational", env, tenant),
-    "Bearer rehearsal-overview",
-  );
+  // Resolve every world before minting, so a missing URL throws with no mint left running.
+  const stripeWorld = resolveWorld("stripe", "operational", env, tenant);
+  const zendeskWorld = resolveWorld("zendesk", "operational", env, tenant);
   const channel = env.RUN_SUMMARY_CHANNEL;
-  const slack =
+  const slackWorld =
     channel && env.ERA_SLACK_OPERATIONAL_URL
-      ? await target(
-          resolveWorld("slack", "operational", env, tenant),
-          "Bearer xoxb-rehearsal-overview",
-        )
+      ? resolveWorld("slack", "operational", env, tenant)
       : null;
+  const [stripe, zendesk, slack] = await Promise.all([
+    target(stripeWorld, "Bearer sk_test_rehearsal_overview"),
+    target(zendeskWorld, "Bearer rehearsal-overview"),
+    slackWorld && target(slackWorld, "Bearer xoxb-rehearsal-overview"),
+  ]);
   const [charges, customers, tickets, messages]: [
     CompanyCharge[],
     CompanyCustomer[],

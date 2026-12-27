@@ -3,9 +3,9 @@ import { CompanySnapshot, type Receipt } from "@rehearsal/contracts";
 import { planHash } from "@rehearsal/core";
 import { createDb, type Db, migrateDb, schema } from "@rehearsal/db";
 import { happyPathBundle } from "@rehearsal/testkit";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app";
-import type { CompanyDeps, CompanyWorld } from "../src/company";
+import { type CompanyDeps, type CompanyWorld, readOperationalWorld } from "../src/company";
 import { bearer, type Caller, fakeIam, member } from "./fake-iam";
 
 /** A small world: what the stubbed operational read returns for an org. */
@@ -54,6 +54,53 @@ describe("GET /api/company without a database", () => {
     );
     const person = member("org_x");
     expect((await get({ db, readWorld: async () => WORLD }, person)).statusCode).toBe(503);
+  });
+});
+
+describe("readOperationalWorld", () => {
+  const env = {
+    ERA_ADMIN_TOKEN: "admin",
+    ERA_STRIPE_OPERATIONAL_URL: "http://stripe.test",
+    ERA_ZENDESK_OPERATIONAL_URL: "http://zendesk.test",
+    ERA_SLACK_OPERATIONAL_URL: "http://slack.test",
+    RUN_SUMMARY_CHANNEL: "C1",
+  };
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("asks for every world's token at once and reads each world with its own", async () => {
+    const mints: Array<() => void> = [];
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const { host, pathname } = new URL(input);
+      if (pathname === "/token") {
+        await new Promise<void>((resolve) => mints.push(resolve));
+        return Response.json({ access_token: `for ${host}`, expires_in: 3600 });
+      }
+      reads.push(`${host} ${new Headers(init.headers).get("x-sim-tenant")}`);
+      return Response.json({ ok: true, data: [], tickets: [], messages: [], has_more: false });
+    });
+    const world = readOperationalWorld("org_x", env);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mints).toHaveLength(3); // none has been answered yet
+    for (const answer of mints) answer();
+    expect(await world).toEqual({ charges: [], customers: [], tickets: [], slack: [] });
+    expect([...new Set(reads)].sort()).toEqual([
+      "slack.test for slack.test",
+      "stripe.test for stripe.test",
+      "zendesk.test for zendesk.test",
+    ]);
+  });
+
+  it("asks for no token when a world's URL is missing", async () => {
+    const fetched = vi.fn();
+    vi.stubGlobal("fetch", fetched);
+    const { ERA_ZENDESK_OPERATIONAL_URL: _, ...partial } = env;
+    await expect(readOperationalWorld("org_x", partial)).rejects.toThrow(
+      "ERA_ZENDESK_OPERATIONAL_URL is not set",
+    );
+    expect(fetched).not.toHaveBeenCalled();
   });
 });
 
