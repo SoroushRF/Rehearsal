@@ -202,7 +202,8 @@ describe("diffQueryMembership", () => {
     expect(holdReason(diffQueryMembership(planned, { ...planned, complete: false }))).toEqual({
       kind: "evidence_unavailable",
       evidenceId: "q_charges_1",
-      detail: "the list could not be read to the end: a page failed, timed out or was malformed",
+      detail:
+        "the list could not be read to the end: it has too many pages to check, or a page failed, timed out or was malformed",
     });
   });
 
@@ -522,7 +523,8 @@ describe("guardAction", () => {
       expect(holdReason(check({ ...withCharge("ch_new", "in_2"), complete: false }))).toEqual({
         kind: "evidence_unavailable",
         evidenceId: "q_charges_1",
-        detail: "the list could not be read to the end: a page failed, timed out or was malformed",
+        detail:
+          "the list could not be read to the end: it has too many pages to check, or a page failed, timed out or was malformed",
       });
     });
 

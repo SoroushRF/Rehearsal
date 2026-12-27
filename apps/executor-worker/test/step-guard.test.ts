@@ -249,7 +249,8 @@ describe("read guard in the executor", () => {
     expect(result.receipts.find((r) => r.actionId === "refund_001")?.holdReason).toEqual({
       kind: "evidence_unavailable",
       evidenceId: "q_charges_001",
-      detail: "the list could not be read to the end: a page failed, timed out or was malformed",
+      detail:
+        "the list could not be read to the end: it has too many pages to check, or a page failed, timed out or was malformed",
     });
     expect(s.world.refunds).toEqual([]);
   });

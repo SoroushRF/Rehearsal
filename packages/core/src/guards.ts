@@ -102,7 +102,7 @@ export function diffQueryMembership(
   if (!current.complete) {
     return unavailable(
       planned.id,
-      "the list could not be read to the end: a page failed, timed out or was malformed",
+      "the list could not be read to the end: it has too many pages to check, or a page failed, timed out or was malformed",
     );
   }
   if (planned.vendor !== current.vendor || !same(planned.predicate, current.predicate)) {
