@@ -18,7 +18,7 @@ import {
   type WorldContext,
 } from "@rehearsal/core";
 import { z } from "zod";
-import { eraFetch, NO_REDIRECTS } from "./era";
+import { eraFetch, NO_REDIRECTS, REQUEST_TIMEOUT_MS, withTimeout } from "./era";
 import type { WorldConfig } from "./worlds";
 
 /** The write half of a ProviderPort. T1 owns the read half (observe, query). */
@@ -124,7 +124,7 @@ async function send(target: WriteTarget, req: PreparedRequest): Promise<Dispatch
       method: req.method,
       headers,
       body: req.body,
-      signal: AbortSignal.timeout(target.timeoutMs ?? 10_000),
+      signal: AbortSignal.timeout(target.timeoutMs ?? REQUEST_TIMEOUT_MS),
     });
     text = await res.text();
   } catch (err) {
@@ -145,12 +145,15 @@ async function send(target: WriteTarget, req: PreparedRequest): Promise<Dispatch
 
 /** GET through the bound tenant with the vendor auth; throws on a non-2xx (reconcile → indeterminate). */
 async function readJson<T>(target: WriteTarget, path: string): Promise<T> {
-  const res = await request(target, path, {
-    headers: { authorization: target.authorization },
-    signal: AbortSignal.timeout(target.timeoutMs ?? 10_000),
+  const limit = target.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const body = await withTimeout(`GET ${path}`, limit, async (signal) => {
+    const res = await request(target, path, {
+      headers: { authorization: target.authorization },
+      signal,
+    });
+    if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
+    return (await res.json()) as T;
   });
-  if (!res.ok) throw new Error(`GET ${path} → ${res.status}`);
-  const body = (await res.json()) as T;
   if ((body as { livemode?: unknown } | null)?.livemode === true) {
     throw new Error(`GET ${path} answered in live mode`);
   }
@@ -381,12 +384,16 @@ export function zendeskWriter(target: WriteTarget): ProviderWriter {
     async preconditions(action: Action, ctx: WorldContext): Promise<Preconditions> {
       assertTarget(target, ctx);
       if (action.kind !== "zendesk.ticket.patchFields") return {};
-      const res = await eraFetch(target.config, ticketPath(action.args.ticketId), {
-        headers: { authorization: target.authorization },
-        signal: AbortSignal.timeout(target.timeoutMs ?? 10_000),
+      const { ticketId } = action.args;
+      const limit = target.timeoutMs ?? REQUEST_TIMEOUT_MS;
+      const { ticket } = await withTimeout(`GET ticket ${ticketId}`, limit, async (signal) => {
+        const res = await eraFetch(target.config, ticketPath(ticketId), {
+          headers: { authorization: target.authorization },
+          signal,
+        });
+        if (!res.ok) throw new Error(`GET ticket ${ticketId} → ${res.status}`);
+        return (await res.json()) as { ticket?: { updated_at?: unknown } };
       });
-      if (!res.ok) throw new Error(`GET ticket ${action.args.ticketId} → ${res.status}`);
-      const { ticket } = (await res.json()) as { ticket?: { updated_at?: unknown } };
       if (typeof ticket?.updated_at !== "string") throw new Error("ticket has no updated_at");
       return { updated_stamp: ticket.updated_at };
     },

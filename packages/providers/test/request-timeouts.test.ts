@@ -18,10 +18,12 @@ import {
   readVerifierEffects,
   rehearsalWorkerWorlds,
   stripeReader,
+  stripeWriter,
   TENANT_TOKEN_ROUTE,
   type WorldConfig,
   workerWorlds,
   zendeskReader,
+  zendeskWriter,
 } from "../src";
 
 // A real loopback server: a mocked fetch can't show whether a limit also covers the answer's body.
@@ -224,15 +226,27 @@ describe("a guard read that never finishes holds its step", () => {
     });
   });
 
-  it.each(["a guard read"])(
+  it.each(["a guard read", "a patch's precondition read", "a reconcile read"])(
     "still ends when garbage is collected while a body is being read: %s",
-    async () => {
+    async (what) => {
       // Node drops fetch's link to its signal here, so the signal alone left many of these waiting
       // out the 300 s default.
       setFlagsFromString("--expose_gc");
       const collect = setInterval(runInNewContext("gc") as () => void, 10);
       fault = { path: /./, kind: "half a body", times: 40 };
-      const read = () => readers().zendesk.observe(ticket, WORLD);
+      const target = {
+        world: "operational",
+        config: { baseUrl: base, tenant: "t", tenantToken: "jwt" },
+        authorization: "Bearer x",
+      } as const;
+      const [refund, patch] = happyPathBundle().manifest.actions as [Action, Action];
+      const read = async (): Promise<unknown> => {
+        if (what === "a guard read") return readers().zendesk.observe(ticket, WORLD);
+        if (what === "a reconcile read") {
+          return stripeWriter(target).reconcile({} as Attempt, refund, WORLD);
+        }
+        return zendeskWriter(target).preconditions?.(patch, WORLD);
+      };
       try {
         const settled = await Promise.allSettled(Array.from({ length: 40 }, read));
         for (const r of settled) {
