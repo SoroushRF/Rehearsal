@@ -1,12 +1,10 @@
 import {
-  type Action,
+  type ActionKind,
   type CompanyCharge,
   type CompanyCustomer,
   type CompanySlackMessage,
   CompanySnapshot,
   type CompanyTicket,
-  PlanManifest,
-  Receipt,
 } from "@rehearsal/contracts";
 import { orgTenant } from "@rehearsal/core";
 import { type Db, schema } from "@rehearsal/db";
@@ -20,8 +18,9 @@ import {
   resolveWorld,
   type WorldConfig,
 } from "@rehearsal/providers";
-import { asc, eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
+import { z } from "zod";
 import { authorizeCollection, bearerToken, type IamClient, refuse } from "./iam";
 
 const { runs, stepReceipts, planVersions } = schema;
@@ -69,63 +68,94 @@ export function registerCompanyRoutes(app: FastifyInstance, deps: CompanyDeps): 
   });
 }
 
+/** The stored fields `changedBy` reads. A row that doesn't fit is skipped, never an error. */
+const RunRow = z.tuple([z.string(), z.string(), z.string()]);
+const ReceiptRow = z.tuple([z.string(), z.string(), z.string(), z.string().min(1).nullable()]);
+const recordId = z.string().min(1).nullable();
+const StepRow = z.tuple([z.string(), z.string(), recordId, recordId, recordId]);
+const PlanRow = z.tuple([z.string(), z.array(z.unknown())]);
+
 /**
  * The record each confirmed write of this org's runs targeted, mapped to the run. Later receipts
- * win. A receipt is tied to its run by plan hash and approval; its target comes from the stored,
- * hash-checked plan's action, never from the receipt's own fields.
+ * win; of two recorded at the same instant, the higher receipt ID, as in `PgJournal.receiptsFor`.
+ * A receipt is tied to its run by plan hash and approval, the latest such run. Its target comes from
+ * the stored plan's action, never from the receipt's own fields, except a Slack post's ID, which only
+ * the receipt has. The plan is looked up by its hash; the hash is not recomputed here.
+ *
+ * One statement, however many plans the org applied: three plain reads, joined here and not in SQL.
+ * Only plans with a confirmed receipt are read, so a run refused before its first write costs little.
+ * Postgres can't estimate a match inside stored JSON, and on stale statistics it joined these row by
+ * row, which took longer than a query per plan.
  */
 export async function changedBy(db: Db, orgId: string): Promise<Record<string, string>> {
-  const rows = await db
-    .select()
-    .from(stepReceipts)
-    .where(eq(stepReceipts.orgId, orgId))
-    .orderBy(asc(stepReceipts.recordedAt));
-  if (rows.length === 0) return {};
-  const runRows = await db
-    .select()
-    .from(runs)
-    .where(eq(runs.orgId, orgId))
-    .orderBy(asc(runs.createdAt));
+  const { rows } = await db.execute<Record<"runs" | "receipts" | "plans", unknown[] | null>>(sql`
+    with confirmed as materialized (
+      select plan_hash, recorded_at, id, json_build_array(plan_hash, action_id, receipt->'approvalId',
+        case receipt->'providerRef'->>'vendor' when 'slack' then receipt->'providerRef'->'id' end
+      ) as fields
+      from ${stepReceipts} where org_id = ${orgId} and receipt->>'outcome' = 'confirmed'
+    )
+    select (
+      select json_agg(json_build_array(plan_hash, approval_id, id) order by created_at, id)
+      from ${runs} where org_id = ${orgId}
+    ) as runs, (
+      select json_agg(fields order by recorded_at, id) from confirmed
+    ) as receipts, (
+      select json_agg(json_build_array(v.plan_hash, (
+        select json_agg(json_build_array(a->'id', a->'kind',
+          a->'args'->'chargeId', a->'args'->'customerId', a->'args'->'ticketId') order by n)
+        from jsonb_array_elements(
+          case jsonb_typeof(v.manifest->'actions') when 'array' then v.manifest->'actions' end
+        ) with ordinality t(a, n)
+      )))
+      from ${planVersions} v
+      where v.org_id = ${orgId}
+        and v.plan_hash = any(array(select distinct plan_hash from confirmed))
+    ) as plans`);
+  const stored = rows[0];
   const runOf = new Map<string, string>();
-  for (const r of runRows) runOf.set(`${r.planHash}|${r.approvalId}`, r.id); // the latest wins
-  const plans = new Map<string, Map<string, Action>>();
-  const actionsOf = async (planHash: string) => {
-    const cached = plans.get(planHash);
-    if (cached) return cached;
-    const [plan] = await db.select().from(planVersions).where(eq(planVersions.planHash, planHash));
-    const manifest = plan && plan.orgId === orgId ? PlanManifest.safeParse(plan.manifest) : null;
-    const byId = new Map(manifest?.success ? manifest.data.actions.map((a) => [a.id, a]) : []);
-    plans.set(planHash, byId);
-    return byId;
-  };
+  for (const [planHash, approvalId, id] of fitting(RunRow, stored?.runs)) {
+    runOf.set(`${planHash}|${approvalId}`, id); // the latest wins
+  }
+  const stepsOf = new Map<string, Map<string, z.infer<typeof StepRow>>>();
+  for (const [planHash, steps] of fitting(PlanRow, stored?.plans)) {
+    stepsOf.set(planHash, new Map(fitting(StepRow, steps).map((s) => [s[0], s])));
+  }
   const changed: Record<string, string> = {};
-  for (const row of rows) {
-    const receipt = Receipt.safeParse(row.receipt);
-    if (!receipt.success || receipt.data.outcome !== "confirmed") continue;
-    const runId = runOf.get(`${row.planHash}|${receipt.data.approvalId}`);
-    if (!runId) continue;
-    const action = (await actionsOf(row.planHash)).get(row.actionId);
-    if (!action) continue;
-    for (const id of targetsOf(action, receipt.data)) changed[id] = runId;
+  for (const [planHash, actionId, approvalId, post] of fitting(ReceiptRow, stored?.receipts)) {
+    const runId = runOf.get(`${planHash}|${approvalId}`);
+    const step = stepsOf.get(planHash)?.get(actionId);
+    const target = step && targetOf(step, post);
+    if (runId && target) changed[target] = runId;
   }
   return changed;
 }
 
-/** The overview record IDs a confirmed write changed. */
-function targetsOf(action: Action, receipt: Receipt): string[] {
-  switch (action.kind) {
+function fitting<T>(shape: z.ZodType<T>, rows: unknown[] | null | undefined): T[] {
+  const out: T[] = [];
+  for (const row of rows ?? []) {
+    const parsed = shape.safeParse(row);
+    if (parsed.success) out.push(parsed.data);
+  }
+  return out;
+}
+
+/** The overview record ID a confirmed write changed. `post` is the Slack message its receipt names. */
+function targetOf(step: z.infer<typeof StepRow>, post: string | null): string | null {
+  const [, kind, chargeId, customerId, ticketId] = step;
+  switch (kind as ActionKind) {
     case "stripe.refund.create":
-      return [action.args.chargeId];
+      return chargeId;
     case "stripe.customer.balanceCredit":
-      return [action.args.customerId];
+      return customerId;
     case "zendesk.ticket.patchFields":
     case "zendesk.ticket.appendPrivateNote":
     case "zendesk.ticket.appendPublicReply":
-      return [String(action.args.ticketId)];
+      return ticketId;
     case "slack.message.postSummary":
-      return receipt.providerRef?.vendor === "slack" ? [receipt.providerRef.id] : [];
+      return post;
     default:
-      return [];
+      return null;
   }
 }
 
