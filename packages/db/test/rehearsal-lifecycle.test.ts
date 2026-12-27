@@ -32,6 +32,7 @@ import {
 } from "../src";
 
 import { isolatedTestDatabase } from "./isolated-db";
+import { manyCases } from "./many-cases";
 
 const POLICIES = [policy, policyV3] as unknown as BillingPolicy[];
 const START = "2026-10-01T12:00:00.000Z";
@@ -67,10 +68,10 @@ describe.skipIf(!process.env.DB_TESTS)(
     });
 
     /** A stored plan in a fresh org, a queued rehearsal of it, and its job payload. */
-    async function requested() {
+    async function requested(plan: PlanManifest = happyPathBundle().manifest) {
       const orgId = `org_${randomUUID()}`;
       const planId = `plan_${randomUUID()}`;
-      const manifest: PlanManifest = { ...happyPathBundle().manifest, orgId, planId };
+      const manifest: PlanManifest = { ...plan, orgId, planId };
       const hash = planHash(manifest);
       await db
         .insert(schema.planVersions)
@@ -92,11 +93,15 @@ describe.skipIf(!process.env.DB_TESTS)(
       return { orgId, planId, manifest, id: res.rehearsalId, data: job?.data };
     }
 
+    /** One step at a time, as a challenged run: the exact counts below depend on it. */
+    const SERIAL = { lanes: 1 };
+
     /** A worker's context over one fake world, with a hook before every send. */
     function worker(
       id: string,
       world: FakeWorld,
       beforeSend: (vendor: "stripe" | "zendesk") => Promise<"send" | "die"> = async () => "send",
+      extra: Partial<RehearsalRunContext> = {},
     ) {
       const torn: string[] = [];
       const wrap = (vendor: "stripe" | "zendesk"): ProviderPort => {
@@ -132,6 +137,7 @@ describe.skipIf(!process.env.DB_TESTS)(
           torn.push(rid);
         },
         sleep: async () => {},
+        ...extra,
       };
       return { ctx, torn };
     }
@@ -201,7 +207,7 @@ describe.skipIf(!process.env.DB_TESTS)(
       const r = await requested();
       const world = worldFromManifest(r.manifest.observations);
       let sends = 0;
-      const w = worker(r.id, world, async () => (++sends === 1 ? "die" : "send"));
+      const w = worker(r.id, world, async () => (++sends === 1 ? "die" : "send"), SERIAL);
       crashedRuns.push(runRehearsalJob(r.data, w.ctx)); // suspended until cleanup: the worker is gone
       await untilDispatched(r.orgId, r.id, world);
       expect(world.effects).toHaveLength(1);
@@ -248,7 +254,7 @@ describe.skipIf(!process.env.DB_TESTS)(
       crashedRuns.push(
         runRehearsalJob(
           r.data,
-          worker(r.id, world, async () => (++sends === 1 ? "die" : "send")).ctx,
+          worker(r.id, world, async () => (++sends === 1 ? "die" : "send"), SERIAL).ctx,
         ),
       );
       await untilDispatched(r.orgId, r.id, world);
@@ -284,14 +290,19 @@ describe.skipIf(!process.env.DB_TESTS)(
       const world = worldFromManifest(r.manifest.observations);
       let sends = 0;
       const early = sweeper(r.orgId, world, at(2));
-      const w = worker(r.id, world, async () => {
-        if (++sends === 1) {
-          expect(await cancelRehearsal(db, r.orgId, r.id, { now: at(1) })).toBe("cancelled");
-          // A sweep while that send is still on the wire leaves it to the live worker.
-          expect(await early.run()).toMatchObject({ tornDown: [], retained: [] });
-        }
-        return "send";
-      });
+      const w = worker(
+        r.id,
+        world,
+        async () => {
+          if (++sends === 1) {
+            expect(await cancelRehearsal(db, r.orgId, r.id, { now: at(1) })).toBe("cancelled");
+            // A sweep while that send is still on the wire leaves it to the live worker.
+            expect(await early.run()).toMatchObject({ tornDown: [], retained: [] });
+          }
+          return "send";
+        },
+        SERIAL,
+      );
       const result = await runRehearsalJob(r.data, w.ctx);
       expect(result).toMatchObject({ kind: "ran", state: "cancelled" });
       expect(early.torn).toEqual([]);
@@ -329,21 +340,98 @@ describe.skipIf(!process.env.DB_TESTS)(
       const r = await requested();
       const world = worldFromManifest(r.manifest.observations);
       let sends = 0;
-      const w = worker(r.id, world, async () => {
-        if (++sends === 1) {
-          // As the sweeper would after an expired lease, while this worker is only slow.
-          await transitionRehearsal(db, r.orgId, r.id, ["running"], "failed", {
-            now: at(LEASE + 1),
-            detail: "lease expired in running",
-          });
-        }
-        return "send";
-      });
+      const w = worker(
+        r.id,
+        world,
+        async () => {
+          if (++sends === 1) {
+            // As the sweeper would after an expired lease, while this worker is only slow.
+            await transitionRehearsal(db, r.orgId, r.id, ["running"], "failed", {
+              now: at(LEASE + 1),
+              detail: "lease expired in running",
+            });
+          }
+          return "send";
+        },
+        SERIAL,
+      );
       const result = await runRehearsalJob(r.data, w.ctx);
       expect(result).toMatchObject({ kind: "ran", state: "failed" });
       expect(world.effects).toHaveLength(1);
       expect((await loadRehearsal(db, r.orgId, r.id))?.state).toBe("failed");
     }, 30_000);
+
+    // The same three, with the lanes an unchallenged rehearsal really runs. Up to four sends can
+    // be under way when it ends, so what is asserted is the guarantee: every send that reached the
+    // tenant was journaled as dispatched before the end, and none became dispatched after it.
+    const dispatched = async (orgId: string, id: string) =>
+      (await attempts(orgId, id)).filter((a) => a.state !== "prepared").map((a) => a.id);
+
+    it("lanes: a worker that dies with four sends out: the sweeper reads all four back, then tears down", async () => {
+      const r = await requested(manyCases(6));
+      const world = worldFromManifest(r.manifest.observations);
+      let out = 0;
+      crashedRuns.push(
+        runRehearsalJob(
+          r.data,
+          worker(r.id, world, async () => {
+            out++;
+            return "die";
+          }).ctx,
+        ),
+      );
+      for (let i = 0; i < 400 && world.effects.length < 4; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect([out, world.effects.length]).toEqual([4, 4]);
+      const s = sweeper(r.orgId, world, at(LEASE + 1));
+      expect(await s.run()).toMatchObject({ expired: [r.id], tornDown: [r.id], retained: [] });
+      expect((await attempts(r.orgId, r.id)).map((a) => a.state)).toEqual(
+        Array(4).fill("reconciled"),
+      );
+      expect(world.effects).toHaveLength(4);
+      const [report] = await rehearsalReportsFor(db, r.orgId, r.planId);
+      expect(report?.steps.filter((x) => x.result?.outcome === "confirmed")).toHaveLength(4);
+      await operationalUntouched(r.orgId);
+    }, 30_000);
+
+    it.each([
+      ["a cancel", "cancelled"],
+      ["the sweeper's expired lease", "failed"],
+    ] as const)(
+      "lanes: %s mid-run lets only the sends already dispatched finish",
+      async (_, state) => {
+        const r = await requested(manyCases(6));
+        const world = worldFromManifest(r.manifest.observations);
+        let sends = 0;
+        let byTheEnd: string[] = [];
+        const w = worker(r.id, world, async () => {
+          if (++sends === 5) {
+            await transitionRehearsal(db, r.orgId, r.id, ["running"], state, { now: at(1) });
+            byTheEnd = await dispatched(r.orgId, r.id);
+          }
+          return "send";
+        });
+        const result = await runRehearsalJob(r.data, w.ctx);
+        expect(result).toMatchObject({ kind: "ran", state });
+        expect(byTheEnd.length).toBeGreaterThanOrEqual(5);
+        expect(byTheEnd.length).toBeLessThanOrEqual(8);
+        const after = await attempts(r.orgId, r.id);
+        expect((await dispatched(r.orgId, r.id)).sort()).toEqual(byTheEnd.sort());
+        expect(world.effects).toHaveLength(byTheEnd.length);
+        // Each of them finished and was read back; anything else journaled was never sent.
+        expect(after.filter((a) => a.state !== "confirmed" && a.state !== "prepared")).toEqual([]);
+        const report = result.kind === "ran" ? result.report : null;
+        const recorded = report?.steps.filter((x) => x.result !== null) ?? [];
+        expect(recorded.map((x) => x.result?.outcome)).toEqual(
+          Array(byTheEnd.length).fill("confirmed"),
+        );
+        expect(report?.limitations.join(" ")).not.toMatch(/rehearsal .* is (cancelled|failed)/);
+        expect(w.torn).toEqual([r.id]);
+        await operationalUntouched(r.orgId);
+      },
+      30_000,
+    );
 
     it("two sweepers at once reset a tenant once", async () => {
       const r = await requested();

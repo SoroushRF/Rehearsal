@@ -25,6 +25,7 @@ import {
   type RehearsalRunResult,
   rehearsalInFlight,
   rehearsalReport,
+  rehearsalSettling,
   runRehearsalJob,
 } from "./rehearsal-runner";
 import { clearContainerSetDirty } from "./rehearsal-sets";
@@ -123,7 +124,7 @@ export interface RehearsalSweep {
   expired: string[];
   /** Tenant reset. */
   tornDown: string[];
-  /** Kept: a send is still in flight after reading. */
+  /** Kept: a send is still in flight after reading, or went out within `SETTLE_MS` unanswered. */
   retained: string[];
   /** Kept past `handOffAfterMs`, reported to an operator now (once each). */
   handedOff: string[];
@@ -144,8 +145,9 @@ type Row = {
  * One pass of the sweeper (decision 0013, §5). It fails, never resumes, a rehearsal whose lease
  * expired; reads back every send it left in flight, through a read-only pass in its own tenant;
  * writes the report if the worker died before it could; and resets the tenant only once nothing
- * is in flight. A tenant still holding an unknown outcome is kept, and after `handOffAfterMs` is
- * handed to an operator. One sweeper acts at a time; another returns at once.
+ * is in flight and `SETTLE_MS` has passed since the last unanswered send. A tenant still holding an
+ * unknown outcome is kept, and after `handOffAfterMs` is handed to an operator. One sweeper acts at
+ * a time; another returns at once.
  */
 export async function sweepRehearsals(ctx: RehearsalSweepContext): Promise<RehearsalSweep> {
   const out: RehearsalSweep = { expired: [], tornDown: [], retained: [], handedOff: [] };
@@ -253,6 +255,10 @@ async function sweepOne(ctx: RehearsalSweepContext, row: Row, out: RehearsalSwee
       });
       out.handedOff.push(id);
     }
+    return;
+  }
+  if (await rehearsalSettling(db, orgId, id, now)) {
+    out.retained.push(id); // a later sweep resets it: nothing here for an operator to resolve
     return;
   }
   await ctx.teardown(id, ended);

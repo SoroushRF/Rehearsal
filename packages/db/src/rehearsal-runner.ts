@@ -23,6 +23,7 @@ import {
   challengesDigest,
   planHash as computePlanHash,
   createCompensator,
+  DispatchRefused,
   executeRehearsal,
   fingerprint,
   type JournalPort,
@@ -39,7 +40,8 @@ import {
   VERIFIER_VERSION,
   type WorldContext,
 } from "@rehearsal/core";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Db } from "./index";
 import { isLegalTransition } from "./journal";
 import { loadRegistry } from "./precedents";
@@ -57,7 +59,15 @@ import {
   saveRehearsalReport,
   transitionRehearsal,
 } from "./rehearsals";
-import { planVersions, rehearsalAttempts } from "./schema";
+import { planVersions, rehearsalAttempts, rehearsalEvents, rehearsals } from "./schema";
+
+/**
+ * Independent cases an unchallenged rehearsal applies at once. The same number as the executor
+ * worker's default (`EXECUTOR_CASE_CONCURRENCY`), so a rehearsal puts the plan through the
+ * concurrency its apply will have. A challenged run stays at one: the order of its events is part
+ * of its evidence.
+ */
+export const REHEARSAL_LANES = 4;
 
 /** The limitation a report carries when a send was still in flight as the run ended. */
 export const IN_FLIGHT_KEPT =
@@ -70,6 +80,33 @@ export async function rehearsalInFlight(db: Db, orgId: string, rehearsalId: stri
     .from(rehearsalAttempts)
     .where(and(eq(rehearsalAttempts.orgId, orgId), eq(rehearsalAttempts.rehearsalId, rehearsalId)));
   return rows.filter((r) => r.state === "dispatched" || r.state === "unknown_outcome");
+}
+
+/**
+ * How long after its dispatch a send with no provider answer of its own may still reach the tenant.
+ * The reads can close such a send without it having arrived: a replay is reconciled as soon as they
+ * find the first copy's effect. The writers give a request up after 10 s, so 60 s (one sweep) covers
+ * the request and a slow worker. What remains is a worker frozen for longer than this between
+ * journaling a send and sending it (or waiting that long for the gate's lock): that send can arrive
+ * after the reset.
+ */
+export const SETTLE_MS = 60_000;
+
+/** Whether a send without an answer of its own is recent enough to still be on the wire. */
+export async function rehearsalSettling(db: Db, orgId: string, id: string, now: Date) {
+  const [recent] = await db
+    .select({ id: rehearsalAttempts.id })
+    .from(rehearsalAttempts)
+    .where(
+      and(
+        eq(rehearsalAttempts.orgId, orgId),
+        eq(rehearsalAttempts.rehearsalId, id),
+        isNull(rehearsalAttempts.providerStatus),
+        gt(rehearsalAttempts.dispatchedAt, new Date(now.getTime() - SETTLE_MS)),
+      ),
+    )
+    .limit(1);
+  return recent !== undefined;
 }
 
 /**
@@ -267,26 +304,77 @@ export class RehearsalRunJournal implements JournalPort {
     const current = this.attempts.get(attemptId);
     if (current?.state !== from) throw new Error(`attempt ${attemptId} is not in state ${from}`);
     const next = { ...current, ...patch, state: to };
-    const updated = await this.db
-      .update(rehearsalAttempts)
-      .set({
-        state: to,
-        ...(patch.providerStatus !== undefined && { providerStatus: patch.providerStatus }),
-        ...(patch.error !== undefined && { error: patch.error }),
-        ...(patch.dispatchedAt && { dispatchedAt: new Date(patch.dispatchedAt) }),
-        ...(patch.settledAt && { settledAt: new Date(patch.settledAt) }),
-      })
-      .where(
-        and(
-          eq(rehearsalAttempts.orgId, this.orgId),
-          eq(rehearsalAttempts.id, attemptId),
-          eq(rehearsalAttempts.state, from),
-        ),
-      )
-      .returning({ id: rehearsalAttempts.id });
+    const update = (db: Pick<Db, "update">) =>
+      db
+        .update(rehearsalAttempts)
+        .set({
+          state: to,
+          ...(patch.providerStatus !== undefined && { providerStatus: patch.providerStatus }),
+          ...(patch.error !== undefined && { error: patch.error }),
+          ...(patch.dispatchedAt && { dispatchedAt: new Date(patch.dispatchedAt) }),
+          ...(patch.settledAt && { settledAt: new Date(patch.settledAt) }),
+        })
+        .where(
+          and(
+            eq(rehearsalAttempts.orgId, this.orgId),
+            eq(rehearsalAttempts.id, attemptId),
+            eq(rehearsalAttempts.state, from),
+          ),
+        )
+        .returning({ id: rehearsalAttempts.id });
+    const updated = to === "dispatched" ? await this.#whileRunning(update) : await update(this.db);
     if (updated.length !== 1) throw new Error(`attempt ${attemptId} is not in state ${from}`);
     this.attempts.set(attemptId, next);
     return next;
+  }
+
+  /**
+   * `write` in one transaction with proof that the rehearsal is still running, else
+   * `DispatchRefused`. So once a rehearsal has left `running`, no attempt becomes dispatched, and
+   * whoever ended it (a cancel, the sweeper) then finds every send that can still reach the tenant.
+   *
+   * The share lock waits for `transitionRehearsal`'s `for update` on the same row, and the other
+   * way round; lanes don't wait for each other. The state is read in its own statement on purpose:
+   * it lives in `rehearsal_events`, and under READ COMMITTED only a statement that starts after the
+   * lock is granted sees the event the other side just committed. One joined statement would not.
+   *
+   * The client is checked out by hand because drizzle's `transaction` leaks it when `begin` fails.
+   */
+  async #whileRunning<T>(write: (db: Pick<Db, "update">) => Promise<T>): Promise<T> {
+    const client = await this.db.$client.connect();
+    const ignore = () => {}; // a dropped connection fails the statement; it must not end the process
+    client.on("error", ignore);
+    let committed = false;
+    try {
+      await client.query("begin isolation level read committed");
+      const tx = drizzle(client);
+      await tx
+        .select({ id: rehearsals.id })
+        .from(rehearsals)
+        .where(and(eq(rehearsals.orgId, this.orgId), eq(rehearsals.id, this.rehearsalId)))
+        .for("share");
+      const [last] = await tx
+        .select({ state: rehearsalEvents.state })
+        .from(rehearsalEvents)
+        .where(
+          and(
+            eq(rehearsalEvents.orgId, this.orgId),
+            eq(rehearsalEvents.rehearsalId, this.rehearsalId),
+          ),
+        )
+        .orderBy(desc(rehearsalEvents.seq))
+        .limit(1);
+      const written = last?.state === "running" ? { rows: await write(tx) } : null;
+      await client.query("commit");
+      committed = true;
+      if (written) return written.rows;
+      throw new DispatchRefused(
+        `rehearsal ${this.rehearsalId} is ${last?.state ?? "not stored"}: nothing more is sent`,
+      );
+    } finally {
+      client.release(!committed); // discarded unless it committed, which also rolls it back
+      client.off("error", ignore);
+    }
   }
 
   async attemptsFor(planHash: string, actionId: string): Promise<Attempt[]> {
@@ -383,6 +471,8 @@ export interface RehearsalRunContext {
   compensate?: Compensator;
   retry?: Partial<RetryPolicy>;
   sleep?: (ms: number) => Promise<void>;
+  /** Default `REHEARSAL_LANES`. Ignored by a challenged run, which is always serial. */
+  lanes?: number;
   /**
    * T3.16, operator side: apply a resolved, allowlisted challenge to this rehearsal's tenant
    * (inject before the run, the teammate edit after a named step is rejected). The worker can't
@@ -527,16 +617,16 @@ export async function runRehearsalJob(
     outcome: RunOutcome | null,
   ): Promise<RehearsalRunResult> => {
     const current = (await loadRehearsal(ctx.db, orgId, id))?.state;
-    if (current !== state) {
-      await transitionRehearsal(
+    const endedHere =
+      current !== state &&
+      (await transitionRehearsal(
         ctx.db,
         orgId,
         id,
         ["provisioning", "running", "verifying"],
         state,
         { now: now(), detail },
-      );
-    }
+      ));
     const ended = (await loadRehearsal(ctx.db, orgId, id))?.state;
     let report: ExecutionRehearsalReport | null = null;
     const inFlight = await rehearsalInFlight(ctx.db, orgId, id);
@@ -589,7 +679,12 @@ export async function runRehearsalJob(
     }
     // A send whose outcome is unknown keeps the tenant for reads: the sweeper reconciles it and
     // tears down only once nothing is in flight (or hands it to an operator).
-    if (inFlight.length > 0) {
+    // The same when it was ended under this worker (a cancel, an expired lease): the sweeper may have
+    // closed, from its own reads, a send that is still on the wire.
+    if (
+      inFlight.length > 0 ||
+      (!endedHere && (await rehearsalSettling(ctx.db, orgId, id, now())))
+    ) {
       await releaseSet();
       return {
         kind: "ran",
@@ -791,6 +886,7 @@ export async function runRehearsalJob(
         compensate,
         retry: ctx.retry,
         sleep: ctx.sleep,
+        caseConcurrency: challenged ? 1 : (ctx.lanes ?? REHEARSAL_LANES),
       },
     );
   let outcome: RunOutcome;

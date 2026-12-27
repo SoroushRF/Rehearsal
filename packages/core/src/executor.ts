@@ -25,18 +25,19 @@ import { decisionEchoes } from "./echo";
 import { creditEffectMatches, refundEffectMatches } from "./effects";
 import { planHash as computePlanHash, fingerprint, sha256Hex } from "./hash";
 import { type BillingPolicy, evaluateBillingPolicy } from "./policy";
-import type {
-  Clock,
-  DispatchResult,
-  JournalPort,
-  Preconditions,
-  PreparedRequest,
-  ProviderPort,
-  ReconcileResult,
-  ResolvedBindings,
-  SettleStep,
-  SettleTransition,
-  WorldContext,
+import {
+  type Clock,
+  DispatchRefused,
+  type DispatchResult,
+  type JournalPort,
+  type Preconditions,
+  type PreparedRequest,
+  type ProviderPort,
+  type ReconcileResult,
+  type ResolvedBindings,
+  type SettleStep,
+  type SettleTransition,
+  type WorldContext,
 } from "./ports";
 import {
   checkPrecedentBasis,
@@ -960,12 +961,13 @@ async function applyLocked(
   let cancelled = false;
   /** Set on an unexpected failure in any lane: no lane starts another action or send. */
   let stopped = false;
+  const noteCancelled = async (where: string) => {
+    cancelled = true;
+    await journal.appendEvent(job.runId, "run.cancelled", { before: where }).catch(() => {});
+  };
   const checkCancelled = async (where: string) => {
     if (cancelled) return true;
-    if (await deps.store.runCancelled?.(job.orgId, job.runId)) {
-      cancelled = true;
-      await journal.appendEvent(job.runId, "run.cancelled", { before: where }).catch(() => {});
-    }
+    if (await deps.store.runCancelled?.(job.orgId, job.runId)) await noteCancelled(where);
     return cancelled;
   };
   /** Admission isn't a lease: before every send, the grant must still be the admitted one. */
@@ -1866,6 +1868,22 @@ async function applyLocked(
       return deps.guard ? deps.guard(step, await guardContext(step)) : null;
     };
 
+    /** Stopped before a send: only an earlier send of this step still needs its receipt. */
+    const stopUnsent = async () => {
+      if (unknownSends.length === 0) return;
+      return settle(
+        action,
+        receiptFor(action, "unknown_outcome", {
+          holdReason: { kind: "unresolved_outcome", attemptId: unknownSends[0] as string },
+          limitations: [
+            cancelled
+              ? "run cancelled; earlier send outcome remains unknown"
+              : "run stopped on an error in another case; earlier send outcome remains unknown",
+          ],
+        }),
+      );
+    };
+
     for (let n = 1; ; n++) {
       // A definite refusal did nothing. Revalidate before another fresh send after backoff.
       // Unknown sends use only an identical provider-idempotent replay: our earlier effect
@@ -1895,22 +1913,7 @@ async function applyLocked(
       // A cancel stops the next send, including a retry. An earlier send of this step whose
       // outcome is unknown stays unknown (it is reconciled by a later run, never re-sent here).
       // Another lane hit an unexpected error: send nothing more here either.
-      if (stopped || (await checkCancelled(`send ${action.id}`))) {
-        if (unknownSends.length > 0) {
-          return settle(
-            action,
-            receiptFor(action, "unknown_outcome", {
-              holdReason: { kind: "unresolved_outcome", attemptId: unknownSends[0] as string },
-              limitations: [
-                cancelled
-                  ? "run cancelled; earlier send outcome remains unknown"
-                  : "run stopped on an error in another case; earlier send outcome remains unknown",
-              ],
-            }),
-          );
-        }
-        return;
-      }
+      if (stopped || (await checkCancelled(`send ${action.id}`))) return stopUnsent();
       // Admission is not a lease to keep spending after revocation or expiry. Re-read the
       // same immutable grant before every send, including a retry after backoff.
       if (!(await grantStillValid())) {
@@ -1955,7 +1958,14 @@ async function applyLocked(
       }
       const current: string = attemptId;
       // Marked dispatched BEFORE the network call: a crash after this point is an unknown outcome.
-      await journal.transition(current, "prepared", "dispatched", { dispatchedAt: at() });
+      try {
+        await journal.transition(current, "prepared", "dispatched", { dispatchedAt: at() });
+      } catch (err) {
+        if (!(err instanceof DispatchRefused)) throw err;
+        // The run ended after the check above: the same cancel, seen by the journal instead.
+        if (!cancelled) await noteCancelled(`send ${action.id}`);
+        return stopUnsent();
+      }
       inFlightAttempts.add(current);
 
       let result: DispatchResult;

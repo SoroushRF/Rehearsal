@@ -114,7 +114,7 @@ queued → provisioning → running → verifying → completed | failed | cance
 - A step with an unknown outcome is reconciled by reads inside the rehearsal, exactly as in operation.
 - If it is still unknown when the run ends, the report says **unknown**, never passed.
 - The verifier (T4.12) reads the tenant before teardown. Teardown resets the tenant and is idempotent.
-- A worker that dies mid-rehearsal leaves the tenant; T3.16's sweeper resets `rh-*` tenants whose rehearsal is terminal or whose lease expired.
+- A worker that dies mid-rehearsal leaves the tenant; T3.16's sweeper resets `rh-*` tenants whose rehearsal is terminal or whose lease expired. It waits until nothing is in flight and 60 s have passed since the last send with no answer of its own, which may still be on the wire.
 - A rehearsal is never resumed into a fresh tenant under the same ID. A retry is a new rehearsal with a new tenant, because the old tenant's state is unknown.
 
 ### 6. Rollout

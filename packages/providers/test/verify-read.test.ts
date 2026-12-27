@@ -189,6 +189,86 @@ describe("rehearsal verifier reads (T4.12)", () => {
     });
   });
 
+  it("reads each record once, a few at a time, and gives each its own answer in any order", async () => {
+    let now = 0;
+    let most = 0;
+    // Twelve cases, each with a refund, a credit and a patch, a note and a reply on one ticket.
+    const plan = everyKind(12);
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = String(input);
+      calls.push({ url });
+      most = Math.max(most, ++now);
+      await new Promise((r) => setTimeout(r, Math.random() * 8));
+      now--;
+      const id = /(?:ch_|cus_|tickets\/70)0?(\w+)/.exec(url)?.[1] ?? "";
+      if (/_3\b|\/7003/.test(url)) return new Response("down", { status: 503 });
+      if (url.includes("/v1/refunds")) {
+        const row = { id: `re_${id}`, status: "succeeded", amount: 1, currency: "cad" };
+        return Response.json({ data: [{ ...row, charge: `ch_${id}` }], has_more: false });
+      }
+      if (url.includes("/balance_transactions")) {
+        const row = { id: `cb_${id}`, amount: -1, currency: "cad", type: "adjustment" };
+        return Response.json({ data: [row], has_more: false });
+      }
+      if (url.includes("/comments.json")) {
+        return Response.json({
+          comments: [{ body: `note ${id}`, public: false }],
+          next_page: null,
+        });
+      }
+      if (url.includes("conversations.history")) {
+        return Response.json({ ok: true, messages: [{ text: "a &amp; b" }], has_more: false });
+      }
+      return Response.json({ ticket: { priority: id, status: "open" } });
+    });
+    const reads = await readVerifierEffects({
+      manifest: plan,
+      rehearsalId,
+      scenario: { id: "clean", version: 1 },
+      worlds: {
+        ...worlds(),
+        slack: { baseUrl: "http://127.0.0.1:8123", tenant: "rh-abcd1234", tenantToken: "signed" },
+      },
+      env: env({
+        ERA_SLACK_REHEARSAL_URL: "http://127.0.0.1:8123",
+        ERA_SLACK_PLANNING_URL: "http://127.0.0.1:8121",
+        ERA_SLACK_OPERATIONAL_URL: "http://127.0.0.1:8122",
+      }),
+    });
+    expect(calls).toHaveLength(12 * 4 + 1);
+    expect(new Set(calls.map((call) => call.url)).size).toBe(calls.length);
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(8);
+    for (let i = 1; i <= 12; i++) {
+      const ticket = String(7000 + i);
+      const four = [
+        reads.refunds[`ch_${i}`],
+        reads.credits[`cus_${i}`],
+        reads.tickets[ticket],
+        reads.comments[ticket],
+      ];
+      if (i === 3) {
+        expect(four).toEqual([
+          { ok: false, detail: "GET /v1/refunds?charge=ch_3&limit=100 → 503" },
+          { ok: false, detail: "GET /v1/customers/cus_3/balance_transactions?limit=100 → 503" },
+          { ok: false, detail: "GET /api/v2/tickets/7003.json → 503" },
+          { ok: false, detail: "GET /api/v2/tickets/7003/comments.json → 503" },
+        ]);
+        continue;
+      }
+      expect(four).toMatchObject([
+        { ok: true, value: { refunds: [{ id: `re_${i}`, chargeId: `ch_${i}` }] } },
+        { ok: true, value: { credits: [{ id: `cb_${i}` }] } },
+        { ok: true, value: { priority: String(i), status: "open" } },
+        { ok: true, value: { complete: true, comments: [{ body: `note ${i}` }] } },
+      ]);
+    }
+    expect(reads.slack.C_BILLING).toEqual({
+      ok: true,
+      value: { complete: true, texts: ["a & b"] },
+    });
+  });
+
   it("does not treat a Slack page that says there is more history as the whole channel", async () => {
     stub(() => Response.json({ ok: true, messages: [], has_more: true }));
     const reads = await readVerifierEffects({
@@ -247,6 +327,29 @@ function slackOnly(source: PlanManifest): PlanManifest {
           },
         },
       },
+    ],
+  };
+}
+
+/** `n` cases that write every kind of record; a case's note and reply share its patched ticket. */
+function everyKind(n: number): PlanManifest {
+  const [summary] = slackOnly(manifest).actions;
+  const step = (kind: string, id: string, args: unknown) =>
+    ({ ...summary, id, kind, args }) as unknown as PlanManifest["actions"][number];
+  return {
+    ...manifest,
+    actions: [
+      ...Array.from({ length: n }, (_, k) => k + 1).flatMap((i) => {
+        const ticketId = String(7000 + i);
+        return [
+          step("stripe.refund.create", `refund_${i}`, { chargeId: `ch_${i}` }),
+          step("stripe.customer.balanceCredit", `credit_${i}`, { customerId: `cus_${i}` }),
+          step("zendesk.ticket.patchFields", `patch_${i}`, { ticketId }),
+          step("zendesk.ticket.appendPrivateNote", `note_${i}`, { ticketId }),
+          step("zendesk.ticket.appendPublicReply", `reply_${i}`, { ticketId }),
+        ];
+      }),
+      summary as PlanManifest["actions"][number],
     ],
   };
 }
