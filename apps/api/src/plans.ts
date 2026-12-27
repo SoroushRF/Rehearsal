@@ -111,17 +111,25 @@ function storedOrg(loaded: Exclude<Load, { kind: "not_found" }>): string {
 }
 
 /**
- * Loads one plan by id without an organization. The org on the row is the only one used afterwards.
- * Two organizations sharing an id is not a guess: that is treated as missing.
+ * The one organization that owns a plan id, without reading any manifest. Two organizations
+ * sharing an id is not a guess: that is treated as missing.
  */
-export async function loadPlanById(db: Db | Tx, planId: string, revision?: number): Promise<Load> {
+export async function planOrgOf(db: Db | Tx, planId: string): Promise<string | null> {
   const rows = await db
     .select({ orgId: planVersions.orgId })
     .from(planVersions)
     .where(eq(planVersions.planId, planId));
   const orgs = [...new Set(rows.map((row) => row.orgId))];
-  const orgId = orgs[0];
-  if (!orgId || orgs.length !== 1) return { kind: "not_found" };
+  return orgs.length === 1 ? (orgs[0] ?? null) : null;
+}
+
+/**
+ * Loads one plan by id without an organization. The org on the row (`planOrgOf`) is the only one
+ * used afterwards.
+ */
+export async function loadPlanById(db: Db | Tx, planId: string, revision?: number): Promise<Load> {
+  const orgId = await planOrgOf(db, planId);
+  if (!orgId) return { kind: "not_found" };
   return loadPlan(db, orgId, planId, revision);
 }
 
