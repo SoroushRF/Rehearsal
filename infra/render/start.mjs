@@ -76,9 +76,11 @@ export function materializeEnv(role, source = process.env) {
 }
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-// `dist` sits beside `src` and is ignored by git and Biome.
-export const bundleFile = (role) => `apps/${packages[role]}/dist/main.mjs`;
-export const stampFile = (role) => `apps/${packages[role]}/dist/main.stamp.json`;
+/** Where a service's bundle lives: beside `src`, ignored by git and Biome. */
+export const bundleDir = (role) => join(root, "apps", packages[role], "dist");
+export const bundleFile = (dir) => join(dir, "main.mjs");
+export const stampFile = (dir) => join(dir, "main.stamp.json");
+export const digest = (contents) => createHash("sha256").update(contents).digest("hex");
 
 /** One hash over the names and contents of the repository files a bundle was built from. */
 export function sourceHash(files) {
@@ -90,13 +92,14 @@ export function sourceHash(files) {
   return hash.digest("hex");
 }
 
-/** Why the bundle must not run: absent, or built from other source than what is checked out here. */
-export function bundleProblem(role) {
-  if (!existsSync(join(root, bundleFile(role))) || !existsSync(join(root, stampFile(role))))
-    return "no bundle";
+/** Why the bundle must not run: absent, built from other source than this, or not what was built. */
+export function bundleProblem(dir) {
+  if (!existsSync(bundleFile(dir)) || !existsSync(stampFile(dir))) return "no bundle";
   try {
-    const { hash, files } = JSON.parse(readFileSync(join(root, stampFile(role)), "utf8"));
-    return sourceHash(files) === hash ? undefined : "stale bundle";
+    const { bundle, source, files } = JSON.parse(readFileSync(stampFile(dir), "utf8"));
+    if (sourceHash(files) !== source) return "stale bundle";
+    // A truncated or empty file can still be valid JavaScript that exits 0 having started nothing.
+    return digest(readFileSync(bundleFile(dir))) === bundle ? undefined : "damaged bundle";
   } catch {
     return "stale bundle"; // an unreadable stamp, or a source file that is gone
   }
@@ -107,9 +110,9 @@ export function bundleProblem(role) {
  * of exactly that source. Either way the code that runs is the deployed commit's; the source only
  * starts slower, and says so.
  */
-export function entryArgs(role) {
-  const problem = bundleProblem(role);
-  if (!problem) return ["--enable-source-maps", bundleFile(role)];
+export function entryArgs(role, dir = bundleDir(role)) {
+  const problem = bundleProblem(dir);
+  if (!problem) return ["--enable-source-maps", bundleFile(dir)];
   console.error(
     `${role}: ${problem}, starting from source (slow). The build command must run: node infra/render/bundle.mjs ${role}`,
   );

@@ -1,8 +1,8 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { bundleFile, packages, sourceHash, stampFile } from "./start.mjs";
+import { bundleDir, bundleFile, digest, packages, sourceHash, stampFile } from "./start.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const slashed = (path) => path.replaceAll("\\", "/");
@@ -43,14 +43,14 @@ const dependencyMap = {
   },
 };
 
-// Bundles one service and its dependencies into one file, then stamps it with the hash of what it
-// was built from. The stamp is removed first and written last, so a failed build leaves no bundle
-// that start.mjs would accept. Nothing from the environment is read or defined here.
-export async function bundle(role) {
-  const outfile = join(root, bundleFile(role));
-  const stamp = join(root, stampFile(role));
+// Bundles one service and its dependencies into one file, then stamps it with the hashes of what it
+// was built from and of the file itself. The stamp is removed first and written last, so a failed
+// build leaves no bundle that start.mjs would accept. Nothing from the environment is read here.
+export async function bundle(role, dir = bundleDir(role)) {
+  const outfile = bundleFile(dir);
+  const stamp = stampFile(dir);
   rmSync(stamp, { force: true });
-  mkdirSync(dirname(outfile), { recursive: true });
+  mkdirSync(dir, { recursive: true });
   const { metafile } = await build({
     absWorkingDir: root,
     entryPoints: [`apps/${packages[role]}/src/main.ts`],
@@ -88,7 +88,8 @@ export async function bundle(role) {
   const files = [
     ...new Set([...own, ...manifests, "pnpm-lock.yaml", "infra/render/bundle.mjs"]),
   ].sort();
-  writeFileSync(stamp, `${JSON.stringify({ hash: sourceHash(files), files }, null, 1)}\n`);
+  const hashes = { bundle: digest(readFileSync(outfile)), source: sourceHash(files) };
+  writeFileSync(stamp, `${JSON.stringify({ ...hashes, files }, null, 1)}\n`);
   return { outfile, inputs };
 }
 
@@ -97,5 +98,5 @@ if (process.argv[1] && slashed(process.argv[1]).endsWith("/infra/render/bundle.m
   if (!Object.hasOwn(packages, role))
     throw new Error("expected api, iam, planner, executor or rehearsal");
   await bundle(role);
-  console.log(`bundled ${bundleFile(role)}`);
+  console.log(`bundled ${bundleFile(bundleDir(role))}`);
 }

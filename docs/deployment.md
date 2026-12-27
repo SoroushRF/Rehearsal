@@ -65,10 +65,11 @@ service into `apps/<service>/dist/main.mjs` (ignored by git), and the launcher r
 `node` instead of transpiling the source at every cold start. Source maps keep the TypeScript file
 and line of our own code in stack traces; a dependency's frame names its file only.
 
-The build also stamps the hash of the source, package manifests and lockfile it used. The launcher
-checks it on every start. If the bundle is missing or doesn't match the checked-out source, it
-is not run: the launcher logs `no bundle` or `stale bundle` and starts the current source through
-tsx, as before, only slower. Look for that line after a deploy. The live services are not linked to
+The build also stamps the hash of the source, package manifests and lockfile it used, and of the
+bundle itself. The launcher checks both on every start. If the bundle is missing, was built from
+other source or is not the file that was built, it is not run: the launcher logs `no bundle`,
+`stale bundle` or `damaged bundle` and starts the current source through tsx, as before, only
+slower. Look for that line after a deploy. The live services are not linked to
 a managed Blueprint, so **add the bundle step to each one's build command in Render by hand**; until
 then they start from source.
 

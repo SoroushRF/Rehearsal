@@ -1,17 +1,16 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { REHEARSAL_WORKER_FORBIDDEN } from "@rehearsal/providers";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 // Deployment files are executable Node modules used by Render itself.
 // @ts-expect-error deployment module is plain JavaScript
 import { blueprint } from "../../../infra/render/blueprint.mjs";
 // @ts-expect-error deployment module is plain JavaScript
 import { bundle } from "../../../infra/render/bundle.mjs";
 // @ts-expect-error deployment module is plain JavaScript
-import { bundleProblem, entryArgs, stampFile } from "../../../infra/render/start.mjs";
+import { bundleFile, bundleProblem, entryArgs, stampFile } from "../../../infra/render/start.mjs";
 import { EXECUTOR_FORBIDDEN } from "../../executor-worker/src/credentials";
 import { type DevCerts, generateDevCerts } from "../../iam/src/dev-certs";
 import { PLANNER_FORBIDDEN } from "../../planner-worker/src/credentials";
@@ -23,11 +22,16 @@ type Role = (typeof ROLES)[number];
 const CANARY = "build-time-canary-3f1c";
 const built = {} as Record<Role, { outfile: string; inputs: string[]; code: string }>;
 const running: ChildProcess[] = [];
+// Everything this file writes: its own bundles and throwaway certificates, never a service's `dist`,
+// so two runs can't disturb each other or a real bundle. It is inside the repository because a
+// bundle finds the source tree by relative path, which Windows can't do across drives.
+let work: string;
 let certs: DevCerts;
+const dirOf = (role: Role) => join(work, role);
 
 /** Starts a role the way start.mjs does, with exactly this environment. */
 function run(role: Role, env: NodeJS.ProcessEnv) {
-  const args: string[] = entryArgs(role);
+  const args: string[] = entryArgs(role, dirOf(role));
   expect(args[0]).toBe("--enable-source-maps"); // the bundle, not the source
   const child = spawn(process.execPath, args, {
     cwd: root,
@@ -58,14 +62,15 @@ function run(role: Role, env: NodeJS.ProcessEnv) {
 }
 
 beforeAll(async () => {
-  certs = generateDevCerts(mkdtempSync(join(tmpdir(), "render-bundle-")));
+  work = mkdtempSync(join(root, "node_modules/.render-bundle-"));
+  certs = generateDevCerts(join(work, "certs"));
   // Whatever a build environment holds must not end up in a bundle.
   const held = ["ERA_ADMIN_TOKEN", "DATABASE_URL", "CLERK_SECRET_KEY", "PLANNER_MODEL", "NODE_ENV"];
   const before = held.map((key) => [key, process.env[key]] as const);
   for (const key of held) process.env[key] = CANARY;
   try {
     for (const role of ROLES) {
-      const { outfile, inputs } = await bundle(role);
+      const { outfile, inputs } = await bundle(role, dirOf(role));
       built[role] = { outfile, inputs, code: readFileSync(outfile, "utf8") };
     }
   } finally {
@@ -79,7 +84,8 @@ beforeAll(async () => {
 afterEach(() => {
   for (const child of running.splice(0)) child.kill("SIGKILL");
 });
-afterAll(() => rmSync(certs.dir, { recursive: true, force: true }));
+// Runs after a failed setup too. A process that was just killed can hold its files for a moment.
+afterAll(() => rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
 describe("service bundles", () => {
   it("are built by every service's build command, for its own role", () => {
@@ -137,32 +143,60 @@ describe("service bundles", () => {
   });
 });
 
-describe("a missing or stale bundle", () => {
-  it("never runs: the checked-out source does, and says why", () => {
-    const stamp = join(root, stampFile("iam"));
-    const good = readFileSync(stamp, "utf8");
-    const source = ["--import", "tsx", "apps/iam/src/main.ts"];
+describe("a missing, stale or damaged bundle", () => {
+  const source = ["--import", "tsx", "apps/iam/src/main.ts"];
+  const refused = (dir: string, problem: string) => {
+    const said = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      expect(bundleProblem("iam")).toBeUndefined();
-      const changed = JSON.parse(good);
-      // As if one of the files had other contents when this was built, then as if one had gone.
-      writeFileSync(stamp, JSON.stringify({ ...changed, hash: "0".repeat(64) }));
-      expect(bundleProblem("iam")).toBe("stale bundle");
-      expect(entryArgs("iam")).toEqual(source);
-      writeFileSync(stamp, JSON.stringify({ ...changed, files: [...changed.files, "gone.ts"] }));
-      expect(bundleProblem("iam")).toBe("stale bundle");
-      writeFileSync(stamp, good.slice(0, 40));
-      expect(bundleProblem("iam")).toBe("stale bundle");
-      rmSync(stamp);
-      expect(bundleProblem("iam")).toBe("no bundle");
-      expect(entryArgs("iam")).toEqual(source);
+      expect(entryArgs("iam", dir)).toEqual(source);
+      expect(said.mock.calls.flat().join()).toContain(`iam: ${problem}, starting from source`);
     } finally {
-      writeFileSync(stamp, good);
+      said.mockRestore();
     }
+  };
+  const copy = (name: string) => {
+    const dir = join(work, name);
+    cpSync(dirOf("iam"), dir, { recursive: true });
+    expect(bundleProblem(dir)).toBeUndefined();
+    return dir;
+  };
+
+  it("never runs when it was built from other source: the checked-out source does", () => {
+    const dir = copy("stale");
+    const stamp = stampFile(dir);
+    const good = readFileSync(stamp, "utf8");
+    const parsed = JSON.parse(good);
+    // As if one of the files had other contents when this was built, then as if one had gone.
+    writeFileSync(stamp, JSON.stringify({ ...parsed, source: "0".repeat(64) }));
+    refused(dir, "stale bundle");
+    writeFileSync(stamp, JSON.stringify({ ...parsed, files: [...parsed.files, "gone.ts"] }));
+    refused(dir, "stale bundle");
+    writeFileSync(stamp, good.slice(0, 40));
+    refused(dir, "stale bundle");
+    rmSync(stamp);
+    refused(dir, "no bundle");
+  });
+
+  it("never runs when the file is not the one that was built, though its stamp is intact", () => {
+    const dir = copy("damaged");
+    const file = bundleFile(dir);
+    const good = readFileSync(file);
+    for (const damaged of [
+      good.subarray(0, good.length >> 1),
+      Buffer.alloc(0),
+      Buffer.concat([good, Buffer.from(" ")]),
+    ]) {
+      writeFileSync(file, damaged);
+      refused(dir, "damaged bundle");
+    }
+    rmSync(file);
+    refused(dir, "no bundle");
+    writeFileSync(file, good);
+    expect(bundleProblem(dir)).toBeUndefined();
   });
 
   it("is judged on every file of ours it was built from, the lockfile and package manifests", () => {
-    const { files } = JSON.parse(readFileSync(join(root, stampFile("executor")), "utf8"));
+    const { files } = JSON.parse(readFileSync(stampFile(dirOf("executor")), "utf8"));
     expect(files).toEqual(
       expect.arrayContaining([
         "apps/executor-worker/src/credentials.ts",
