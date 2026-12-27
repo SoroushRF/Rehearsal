@@ -1,7 +1,7 @@
 import type { World } from "@rehearsal/contracts";
 import { orgTenant } from "@rehearsal/core";
 import { z } from "zod";
-import { NO_REDIRECTS } from "./era";
+import { NO_REDIRECTS, REQUEST_TIMEOUT_MS, readText, withTimeout } from "./era";
 import {
   REHEARSAL_URL_KEYS,
   resolveRehearsalWorld,
@@ -100,16 +100,18 @@ export function workerWorlds(
   const doFetch = options.fetch ?? fetch;
 
   const bind = (vendor: EraVendor): WorldConfig => {
-    const mint = async () => {
-      const res = await doFetch(`${apiUrl}${TENANT_TOKEN_ROUTE}`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
-        body: JSON.stringify({ vendor, ...(options.orgId ? { orgId: options.orgId } : {}) }),
-        ...NO_REDIRECTS,
+    const mint = () =>
+      withTimeout(`mint ${vendor}/${world}`, REQUEST_TIMEOUT_MS, async (signal) => {
+        const res = await doFetch(`${apiUrl}${TENANT_TOKEN_ROUTE}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+          body: JSON.stringify({ vendor, ...(options.orgId ? { orgId: options.orgId } : {}) }),
+          signal,
+          ...NO_REDIRECTS,
+        });
+        if (!res.ok) throw new Error(`mint ${vendor}/${world} → ${res.status}`);
+        return MintedToken.parse(JSON.parse(await readText(res, signal)));
       });
-      if (!res.ok) throw new Error(`mint ${vendor}/${world} → ${res.status}`);
-      return MintedToken.parse(await res.json());
-    };
     const tenant = options.orgId ? orgTenant(options.orgId) : undefined;
     return {
       ...resolveWorld(vendor, world, env, tenant),
@@ -205,15 +207,23 @@ export function rehearsalWorkerWorlds(
 
   const bind = (vendor: RehearsalVendor): WorldConfig => {
     const config = resolveRehearsalWorld(vendor, rehearsalId, env);
-    const mint = async () => {
+    const request = async (signal?: AbortSignal) => {
       const res = await doFetch(`${apiUrl}${REHEARSAL_TENANT_TOKEN_ROUTE}`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
         body: JSON.stringify({ vendor, rehearsalId }),
+        signal,
         ...NO_REDIRECTS,
       });
       if (!res.ok) throw new Error(`mint ${vendor}/${config.tenant} → ${res.status}`);
-      const minted = RehearsalMintedToken.parse(await res.json());
+      return RehearsalMintedToken.parse(JSON.parse(await readText(res, signal)));
+    };
+    const mint = async () => {
+      const minted = await withTimeout(
+        `mint ${vendor}/${config.tenant}`,
+        REQUEST_TIMEOUT_MS,
+        request,
+      );
       if (minted.tenant !== config.tenant) {
         throw new Error(`minted for ${minted.tenant}, not ${config.tenant}`);
       }
