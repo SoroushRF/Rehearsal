@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
 import { CONTRACTS_VERSION, type HealthResponse } from "@rehearsal/contracts";
@@ -140,13 +141,26 @@ export function buildApp(
   // Serve the built web app from the same origin in production.
   const root = deps.webRoot === undefined ? webDist : deps.webRoot;
   if (root && existsSync(root)) {
-    app.register(fastifyStatic, { root });
+    const hashedAssets = resolve(root, "assets") + sep;
+    app.register(fastifyStatic, {
+      root,
+      // The web build writes a .br and a .gz beside each text file (apps/web/precompress.ts).
+      preCompressed: true,
+      setHeaders: (reply, path) => {
+        // Vite puts a content hash in every name under assets/, so those never change. Everything
+        // else keeps its name across deploys and is checked on every load. `path` is the file sent.
+        const hashed = path.startsWith(hashedAssets);
+        reply.header("cache-control", hashed ? "public, max-age=31536000, immutable" : "no-cache");
+      },
+    });
     app.setNotFoundHandler((req, reply) => {
       const path = new URL(req.url, "http://localhost").pathname;
       const navigation =
         (req.method === "GET" || req.method === "HEAD") &&
         req.headers.accept?.includes("text/html") &&
         !/^\/(api|internal)(\/|$)/.test(path);
+      // An asset missing during a deploy can exist a moment later; no cache may remember the 404.
+      if (!navigation && path.startsWith("/assets/")) reply.header("cache-control", "no-store");
       return navigation
         ? reply.sendFile("index.html")
         : reply.code(404).send({ error: "not_found" });

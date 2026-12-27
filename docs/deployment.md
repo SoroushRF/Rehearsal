@@ -53,6 +53,12 @@ all services. Postgres rejects external connections.
    startup. To replace the pair later, follow
    [Rotating the Agent Memory keys](#rotating-the-agent-memory-keys-t155).
 
+The web build writes a `.br` and a `.gz` beside every text file (`apps/web/precompress.ts`),
+and the API sends whichever the browser accepts. Files under `assets/` have a content hash in
+their name and are cached for a year as immutable; everything else, including the HTML and the
+saved replays, is `no-cache`, so a deploy shows on the next load. Never put an unhashed file in
+`apps/web/public/assets/`.
+
 The launcher constructs private HTTP URLs from Blueprint host references and writes
 only that service's PEM/Google files to a private temporary directory. IAM uses mTLS
 on port 3443; its certificate must match Render's actual private hostname. The API
