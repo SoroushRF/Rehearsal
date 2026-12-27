@@ -13,6 +13,7 @@
     "api-origin.ts",
     "vite.e2e.config.ts",
     "vitest.config.ts",
-    "playwright.config.ts"
+    "playwright.config.ts",
+    "page-html.ts"
   ]
 }

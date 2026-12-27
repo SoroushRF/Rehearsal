@@ -1,5 +1,6 @@
 /**
- * Which page to show. There is no router: three pages, told apart by the address.
+ * Which page to show. There is no router: three pages, told apart by the address. `main.ts` loads
+ * only that page's code (`pages/`), and only the app's has the sign-in provider.
  *
  *   /?replay=<id>        a saved run (public, static)
  *   /                    the landing page (public, static)
@@ -17,8 +18,15 @@ export function routeFor(pathname: string, search: string): Route {
   return "app";
 }
 
-/** Only the app needs the sign-in provider; the other two pages are static. */
-export const needsAuth = (route: Route) => route === "app";
+/**
+ * The built page (page-html.ts) that starts each route fastest. `pageFile` in apps/api/src/app.ts
+ * decides the same for a real address; its test compares the two.
+ */
+export const PAGE_FILE: Record<Route, string> = {
+  landing: "landing.html",
+  replay: "replay.html",
+  app: "index.html",
+};
 
 /**
  * The signed-in app's sections, in the order a person works through them: their company, the

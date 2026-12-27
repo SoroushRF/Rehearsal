@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { LinkButton } from "../components/ui";
+import { LANDING_TITLE } from "./title";
 
 /** The two paths off this page. The replay is public; /app is where sign-in starts. */
 const LINKS = {
@@ -16,12 +17,13 @@ const FOCUS_CSS = `.landing-cta:focus-visible{box-shadow:var(--ring)}`;
 
 /**
  * The front door. One sentence, the process, and two ways in.
- * Public and static: no sign-in, no API.
+ * Public and static: no sign-in, no API. The build renders it to `landing.html` (page-html.ts) and
+ * the browser gets no script, so an effect or a click handler here works in `pnpm dev` only.
  */
 export function Landing() {
   useEffect(() => {
     const before = document.title;
-    document.title = "Rehearsal: change control for AI agents";
+    document.title = LANDING_TITLE;
     return () => {
       document.title = before;
     };

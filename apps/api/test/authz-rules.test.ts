@@ -56,6 +56,7 @@ const EXEMPT: Record<string, string> = {
   [`POST ${REHEARSAL_TEARDOWN_ROUTE}`]: "rehearsal worker's machine secret, not a person",
   [`POST ${REHEARSAL_CHALLENGE_ROUTE}`]: "rehearsal worker's machine secret, not a person",
   "GET /*": "@fastify/static serving the built web app",
+  "GET /": "the same built web app: picks which of its HTML files answers",
 };
 
 const webRoot = mkdtempSync(join(tmpdir(), "rehearsal-authz-"));

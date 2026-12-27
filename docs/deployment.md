@@ -20,6 +20,11 @@ are off so simulator restarts and extra deployments are deliberate. Each role ha
 own explicit environment; never attach an operator or model-key environment group to
 all services. Postgres rejects external connections.
 
+The web build makes one HTML file per page (`apps/web/page-html.ts`): `landing.html` for `/`,
+`replay.html` for `?replay=…` and `index.html` for the app. The API picks the file from the
+address (`pageFile` in `apps/api/src/app.ts`); with only `index.html` present, every page still
+works, just slower. The landing page is static markup, so a change to it needs a new build.
+
 1. Create a Blueprint from this repository and select the reviewed deployment branch.
 2. Supply Clerk's publishable key to the API build and IAM, and its secret to IAM only.
    `CLERK_AUTHORIZED_PARTIES` must contain the public API/web origin. The API and workers
