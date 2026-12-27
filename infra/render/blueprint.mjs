@@ -54,7 +54,7 @@ function nodeService(name, type, role, envVars, extra = {}) {
     autoDeployTrigger: "off",
     numInstances: 1,
     maxShutdownDelaySeconds: 180,
-    buildCommand: `corepack enable && pnpm install --frozen-lockfile --prod=false${role === "api" ? " && pnpm --filter @rehearsal/web build" : ""}`,
+    buildCommand: `corepack enable && pnpm install --frozen-lockfile --prod=false${role === "api" ? " && pnpm --filter @rehearsal/web build" : ""} && node infra/render/bundle.mjs ${role}`,
     startCommand: `node infra/render/start.mjs ${role}`,
     envVars: [value("NODE_VERSION", "24.11.1"), ...envVars],
     ...extra,

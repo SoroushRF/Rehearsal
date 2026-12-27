@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Render service references provide hostnames, not interpolated URLs. Materialize only the
 // current role's certificate/key. No shared env group or inherited operator .env is loaded.
@@ -57,7 +59,7 @@ export function deploymentEnv(role, source = process.env, writeSecret) {
   return env;
 }
 
-const packages = {
+export const packages = {
   api: "api",
   iam: "iam",
   planner: "planner-worker",
@@ -72,15 +74,54 @@ export function materializeEnv(role, source = process.env) {
     return path;
   });
 }
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+// `dist` sits beside `src` and is ignored by git and Biome.
+export const bundleFile = (role) => `apps/${packages[role]}/dist/main.mjs`;
+export const stampFile = (role) => `apps/${packages[role]}/dist/main.stamp.json`;
+
+/** One hash over the names and contents of the repository files a bundle was built from. */
+export function sourceHash(files) {
+  const hash = createHash("sha256");
+  for (const file of files) {
+    const contents = readFileSync(join(root, file));
+    hash.update(`${file}\0${contents.length}\0`).update(contents);
+  }
+  return hash.digest("hex");
+}
+
+/** Why the bundle must not run: absent, or built from other source than what is checked out here. */
+export function bundleProblem(role) {
+  if (!existsSync(join(root, bundleFile(role))) || !existsSync(join(root, stampFile(role))))
+    return "no bundle";
+  try {
+    const { hash, files } = JSON.parse(readFileSync(join(root, stampFile(role)), "utf8"));
+    return sourceHash(files) === hash ? undefined : "stale bundle";
+  } catch {
+    return "stale bundle"; // an unreadable stamp, or a source file that is gone
+  }
+}
+
+/**
+ * The bundle the build command made, or the checked-out source through tsx when there is no bundle
+ * of exactly that source. Either way the code that runs is the deployed commit's; the source only
+ * starts slower, and says so.
+ */
+export function entryArgs(role) {
+  const problem = bundleProblem(role);
+  if (!problem) return ["--enable-source-maps", bundleFile(role)];
+  console.error(
+    `${role}: ${problem}, starting from source (slow). The build command must run: node infra/render/bundle.mjs ${role}`,
+  );
+  return ["--import", "tsx", `apps/${packages[role]}/src/main.ts`];
+}
+
 if (process.argv[1]?.replaceAll("\\", "/").endsWith("/infra/render/start.mjs")) {
   const role = process.argv[2];
   if (!Object.hasOwn(packages, role))
     throw new Error("expected api, iam, planner, executor or rehearsal");
   const env = materializeEnv(role);
-  const child = spawn(process.execPath, ["--import", "tsx", `apps/${packages[role]}/src/main.ts`], {
-    env,
-    stdio: "inherit",
-  });
+  const child = spawn(process.execPath, entryArgs(role), { env, stdio: "inherit" });
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
   child.on("error", (error) => {
     console.error(error.message);
