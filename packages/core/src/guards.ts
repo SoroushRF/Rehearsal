@@ -100,7 +100,10 @@ export function diffQueryMembership(
     return unavailable(planned.id, "planned query enumeration is incomplete");
   }
   if (!current.complete) {
-    return unavailable(planned.id, "current query enumeration is incomplete");
+    return unavailable(
+      planned.id,
+      "the list could not be read to the end: a page failed, timed out or was malformed",
+    );
   }
   if (planned.vendor !== current.vendor || !same(planned.predicate, current.predicate)) {
     return unavailable(planned.id, "predicate differs from the approved query");
