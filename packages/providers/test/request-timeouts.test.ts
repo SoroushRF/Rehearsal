@@ -355,12 +355,13 @@ describe("a verifier read that never finishes", () => {
       const got = await reads();
       expect(fault.times).toBe(0);
       expect(new Set(limits)).toEqual(new Set([REQUEST_TIMEOUT_MS]));
-      const [first, ...rest] = Object.values(got[kind]);
-      expect(first).toMatchObject({ ok: false });
-      expect(rest.length).toBeGreaterThan(0);
-      for (const r of rest) expect(r).toMatchObject({ ok: true });
+      // Any one of them may meet the fault: the order of these reads is not promised.
+      const all = Object.values<{ ok: boolean }>(got[kind]);
+      const failed = all.filter((r) => !r.ok);
+      expect(failed).toHaveLength(1);
+      expect(all.length).toBeGreaterThan(1);
       if (f !== "dropped mid-body") {
-        expect(first).toMatchObject({ detail: expect.stringMatching(/^GET .*within 10 s$/) });
+        expect(failed[0]).toMatchObject({ detail: expect.stringMatching(/^GET .*within 10 s$/) });
       }
     },
   );
