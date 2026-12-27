@@ -44,6 +44,7 @@ import type { Db } from "./index";
 import { isLegalTransition } from "./journal";
 import { loadRegistry } from "./precedents";
 import {
+  type ContainerSetLock,
   clearContainerSetDirty,
   DEFAULT_CONTAINER_SET,
   dirtyMarkOn,
@@ -491,6 +492,23 @@ export async function runRehearsalJob(
   data: unknown,
   ctx: RehearsalRunContext,
 ): Promise<RehearsalRunResult> {
+  const held: { lock: ContainerSetLock } = { lock: null };
+  try {
+    return await runJob(data, ctx, held);
+  } finally {
+    try {
+      await held.lock?.release();
+    } catch {
+      // If finish didn't release the set, preserve the original error and any dirty mark.
+    }
+  }
+}
+
+async function runJob(
+  data: unknown,
+  ctx: RehearsalRunContext,
+  held: { lock: ContainerSetLock },
+): Promise<RehearsalRunResult> {
   const parsed = ExecutionRehearsalJob.safeParse(data);
   if (!parsed.success) return { kind: "skipped", reason: "malformed rehearsal job" };
   const job = parsed.data;
@@ -604,7 +622,6 @@ export async function runRehearsalJob(
     await releaseSet();
     return { kind: "ran", state: (ended as "completed" | "failed" | "cancelled") ?? state, report };
   };
-  let setLock: { release: () => Promise<void> } | null = null;
   let marked = false;
   /**
    * Confirmed cleanup, then the set is free. Catalog v1 sets no container-wide fault (a
@@ -621,8 +638,8 @@ export async function runRehearsalJob(
       );
       marked = false;
     }
-    await setLock?.release();
-    setLock = null;
+    await held.lock?.release();
+    held.lock = null;
   };
 
   // The exact stored plan, as bound: never actions from a caller, never a silent revision.
@@ -678,10 +695,10 @@ export async function runRehearsalJob(
   }
   // One challenge per container set at a time; unchallenged runs share it (decision 0013 §3).
   const set = ctx.containerSet ?? DEFAULT_CONTAINER_SET;
-  setLock = await holdContainerSet(ctx.db, set, challenged ? "exclusive" : "shared", {
+  held.lock = await holdContainerSet(ctx.db, set, challenged ? "exclusive" : "shared", {
     waitMs: ctx.setWaitMs ?? 10 * 60_000,
   });
-  if (!setLock) {
+  if (!held.lock) {
     return finish("failed", `container set ${set} stayed busy`, null, null);
   }
   const dirty = await dirtyMarkOn(ctx.db, set, id);
