@@ -13,10 +13,10 @@ import {
   transitionRehearsal,
 } from "@rehearsal/db";
 import { billingManifest, rehearsalReportFixture } from "@rehearsal/testkit";
-import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app";
-import { storePlan } from "../src/plans";
+import { loadPlanById, planOrgOf, storePlan } from "../src/plans";
 import { bearer, type Caller, fakeIam, member, support } from "./fake-iam";
 
 const HASH = "a".repeat(64);
@@ -350,6 +350,80 @@ describe.skipIf(!process.env.DB_TESTS)("execution rehearsal routes (real Postgre
     expect(missing.statusCode).toBe(404);
     expect(missing.json()).toEqual(report.json());
     expect(await count(s)).toBe(1);
+  });
+
+  describe("which organization a listed plan belongs to", () => {
+    const get = (planId: string, person: Caller) =>
+      send(deps([person]), "GET", `/api/plans/${encodeURIComponent(planId)}/execution-rehearsals`, {
+        person,
+      });
+    /** Overwrites a stored manifest behind the API's back. Every change to it is corruption. */
+    const corrupt = (s: Seed, manifest: unknown) =>
+      db
+        .update(schema.planVersions)
+        .set({ manifest })
+        .where(eq(schema.planVersions.planHash, s.hash));
+
+    it("lists nothing for a plan with no rehearsals", async () => {
+      const s = await seed();
+      const res = await list(s, s.reader);
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ rehearsals: [] });
+    });
+
+    it("treats an unknown plan id and one shared by two organizations as missing", async () => {
+      const s = await seed();
+      const other = `org_${crypto.randomUUID()}`;
+      await start(s, s.user);
+      expect((await list(s, s.user)).json().rehearsals).toHaveLength(1);
+      await storePlan(db, { ...s.manifest, orgId: other });
+      for (const [planId, person] of [
+        ["plan_unknown", s.user],
+        [s.planId, s.user],
+        [s.planId, support(other)],
+      ] as const) {
+        const res = await get(planId, person);
+        expect(res.statusCode).toBe(404);
+        expect(res.json()).toEqual({ error: "plan_not_found" });
+      }
+      // A token IAM doesn't know is refused before the plan is said to be missing.
+      const stranger = await send(deps([]), "GET", `/api/plans/${s.planId}/execution-rehearsals`, {
+        person: s.user,
+      });
+      expect(stranger.statusCode).toBe(401);
+    });
+
+    it.each([
+      ["another organization's manifest", (s: Seed) => ({ ...s.manifest, orgId: "org_forged" })],
+      ["a manifest that no longer parses", () => ({ nonsense: true })],
+      ["an edited manifest", (s: Seed) => ({ ...s.manifest, actions: [] })],
+      ["a JSON null", () => sql`'null'::jsonb`],
+    ])("still lists the rehearsals of a plan stored with %s, to its own org", async (_, bad) => {
+      const s = await seed();
+      const id = (await start(s, s.user)).json().rehearsal.rehearsalId;
+      await corrupt(s, bad(s));
+      const res = await list(s, s.reader);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().rehearsals).toMatchObject([{ rehearsalId: id, state: "queued" }]);
+      // The org on the row decides, never one named inside the manifest.
+      expect((await list(s, support("org_forged"))).statusCode).toBe(404);
+      expect(await loadPlanById(db, s.planId)).toMatchObject({ kind: "corrupt", orgId: s.orgId });
+      expect(await planOrgOf(db, s.planId)).toBe(s.orgId);
+    });
+
+    it("reads no plan manifest, however many revisions there are", async () => {
+      const s = await seed();
+      await start(s, s.user, { revision: 2, planHash: await reviseOnce(s) });
+      const query = vi.spyOn(db.$client, "query");
+      try {
+        expect((await list(s, s.reader)).json().rehearsals).toHaveLength(1);
+        const texts = query.mock.calls.map(([q]) => (q as unknown as { text: string }).text);
+        expect(texts.filter((t) => t.includes('"plan_versions"'))).toHaveLength(1);
+        expect(texts.filter((t) => t.includes('"manifest"'))).toEqual([]);
+      } finally {
+        query.mockRestore();
+      }
+    });
   });
 
   describe("cancel", () => {

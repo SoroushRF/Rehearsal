@@ -30,7 +30,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { supportSnapshot } from "../../../scripts/seed/snapshot";
 import { authorize, bearerToken, type IamClient, refuse, requirePerson } from "./iam";
-import { loadPlan, loadPlanById } from "./plans";
+import { loadPlan, loadPlanById, planOrgOf } from "./plans";
 
 /**
  * T2.19 (decision 0013): request and read an execution rehearsal. The browser names a stored plan,
@@ -111,13 +111,13 @@ export function registerExecutionRehearsalRoutes(
   app.get<{ Params: { id: string } }>("/api/plans/:id/execution-rehearsals", async (req, reply) => {
     const token = bearerToken(req);
     if (!token) return reply.code(401).send({ error: "unauthenticated" });
-    const loaded = await loadPlanById(deps.db, req.params.id);
-    if (loaded.kind === "not_found") {
+    // Polled while a rehearsal runs, and it serves no plan content: only the owning org is read.
+    const orgId = await planOrgOf(deps.db, req.params.id);
+    if (!orgId) {
       const person = await requirePerson(deps.iam, token);
       if (!person.ok) return refuse(reply, person, "plan_not_found");
       return reply.code(404).send({ error: "plan_not_found" });
     }
-    const orgId = loaded.kind === "corrupt" ? loaded.orgId : loaded.plan.manifest.orgId;
     const gate = await authorize(deps.iam, token, "GET /api/plans/:id/execution-rehearsals", {
       orgId,
     });
