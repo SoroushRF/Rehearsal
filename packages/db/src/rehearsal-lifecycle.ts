@@ -17,7 +17,7 @@ import {
 import { and, eq, sql } from "drizzle-orm";
 import type { PgBoss } from "pg-boss";
 import type { Db } from "./index";
-import { REHEARSAL_QUEUE } from "./queue";
+import { REHEARSAL_QUEUE, workQueue } from "./queue";
 import {
   IN_FLIGHT_KEPT,
   type RehearsalRunContext,
@@ -78,8 +78,7 @@ export async function workRehearsalQueue(
   contextFor: (job: ExecutionRehearsalJob) => Promise<RehearsalRunContext>,
   onResult: (jobId: string, result: RehearsalRunResult) => void = () => {},
 ): Promise<string> {
-  return boss.work(REHEARSAL_QUEUE, { batchSize: 1 }, async ([job]) => {
-    if (!job) return;
+  return workQueue(boss, REHEARSAL_QUEUE, async (job) => {
     const parsed = ExecutionRehearsalJob.safeParse(job.data);
     const result = parsed.success
       ? await runRehearsalJob(job.data, await contextFor(parsed.data))

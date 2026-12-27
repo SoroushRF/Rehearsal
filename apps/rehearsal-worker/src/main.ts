@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { BillingPolicy } from "@rehearsal/core";
-import { createDb, startQueue, sweepRehearsals, workRehearsalQueue } from "@rehearsal/db";
+import {
+  createDb,
+  REHEARSAL_QUEUE,
+  startQueue,
+  stopWorker,
+  sweepRehearsals,
+  workRehearsalQueue,
+} from "@rehearsal/db";
 import policyV1 from "../../../scenarios/billing/policy.v1.json" with { type: "json" };
 import policyV2 from "../../../scenarios/billing/policy.v2.json" with { type: "json" };
 import policyV3 from "../../../scenarios/billing/policy.v3.json" with { type: "json" };
@@ -33,7 +40,7 @@ const config: RehearsalWorkerConfig = {
   evidence: "era_integration",
 };
 
-const boss = await startQueue();
+const boss = await startQueue(undefined, { listen: true });
 await workRehearsalQueue(
   boss,
   async (job) => runContext(job.rehearsalId, config),
@@ -74,7 +81,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     clearInterval(sweeper);
     await sweeping;
     try {
-      await boss.stop({ graceful: true, timeout: 120_000 });
+      await stopWorker(boss, REHEARSAL_QUEUE);
     } catch (err) {
       console.error("pg-boss stop failed", err);
     }
