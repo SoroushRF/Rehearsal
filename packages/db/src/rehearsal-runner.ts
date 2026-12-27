@@ -41,6 +41,7 @@ import {
   type WorldContext,
 } from "@rehearsal/core";
 import { and, desc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Db } from "./index";
 import { isLegalTransition } from "./journal";
 import { loadRegistry } from "./precedents";
@@ -309,35 +310,44 @@ export class RehearsalRunJournal implements JournalPort {
    * way round; lanes don't wait for each other. The state is read in its own statement on purpose:
    * it lives in `rehearsal_events`, and under READ COMMITTED only a statement that starts after the
    * lock is granted sees the event the other side just committed. One joined statement would not.
+   *
+   * The client is checked out by hand because drizzle's `transaction` leaks it when `begin` fails.
    */
   async #whileRunning<T>(write: (db: Pick<Db, "update">) => Promise<T>): Promise<T> {
-    return this.db.transaction(
-      async (tx) => {
-        await tx
-          .select({ id: rehearsals.id })
-          .from(rehearsals)
-          .where(and(eq(rehearsals.orgId, this.orgId), eq(rehearsals.id, this.rehearsalId)))
-          .for("share");
-        const [last] = await tx
-          .select({ state: rehearsalEvents.state })
-          .from(rehearsalEvents)
-          .where(
-            and(
-              eq(rehearsalEvents.orgId, this.orgId),
-              eq(rehearsalEvents.rehearsalId, this.rehearsalId),
-            ),
-          )
-          .orderBy(desc(rehearsalEvents.seq))
-          .limit(1);
-        if (last?.state !== "running") {
-          throw new DispatchRefused(
-            `rehearsal ${this.rehearsalId} is ${last?.state ?? "not stored"}: nothing more is sent`,
-          );
-        }
-        return write(tx);
-      },
-      { isolationLevel: "read committed" },
-    );
+    const client = await this.db.$client.connect();
+    const ignore = () => {}; // a dropped connection fails the statement; it must not end the process
+    client.on("error", ignore);
+    let committed = false;
+    try {
+      await client.query("begin isolation level read committed");
+      const tx = drizzle(client);
+      await tx
+        .select({ id: rehearsals.id })
+        .from(rehearsals)
+        .where(and(eq(rehearsals.orgId, this.orgId), eq(rehearsals.id, this.rehearsalId)))
+        .for("share");
+      const [last] = await tx
+        .select({ state: rehearsalEvents.state })
+        .from(rehearsalEvents)
+        .where(
+          and(
+            eq(rehearsalEvents.orgId, this.orgId),
+            eq(rehearsalEvents.rehearsalId, this.rehearsalId),
+          ),
+        )
+        .orderBy(desc(rehearsalEvents.seq))
+        .limit(1);
+      const written = last?.state === "running" ? { rows: await write(tx) } : null;
+      await client.query("commit");
+      committed = true;
+      if (written) return written.rows;
+      throw new DispatchRefused(
+        `rehearsal ${this.rehearsalId} is ${last?.state ?? "not stored"}: nothing more is sent`,
+      );
+    } finally {
+      client.release(!committed); // discarded unless it committed, which also rolls it back
+      client.off("error", ignore);
+    }
   }
 
   async attemptsFor(planHash: string, actionId: string): Promise<Attempt[]> {

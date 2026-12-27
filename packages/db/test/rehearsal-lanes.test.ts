@@ -159,8 +159,8 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
   }
 
   /** One prepared attempt in the rehearsal's journal, written through its own connections. */
-  async function prepared(r: Requested, attemptNo = 1) {
-    const journal = new RehearsalRunJournal(other, r.orgId, r.id);
+  async function prepared(r: Requested, attemptNo = 1, through = other) {
+    const journal = new RehearsalRunJournal(through, r.orgId, r.id);
     const id = `att_${randomUUID()}`;
     const attempt: Attempt = {
       id,
@@ -280,6 +280,54 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
     await running(r);
     const a = await prepared({ ...r, orgId: "org_other" });
     await expect(a.dispatch()).rejects.toBeInstanceOf(DispatchRefused);
+  }, 30_000);
+
+  it.each(["begin", "for share", "rehearsal_events", "update", "commit"])(
+    "a backend that dies at the gate's `%s` leaves the attempt prepared and no connection behind",
+    async (statement) => {
+      const r = await requested(manyCases(1));
+      await running(r);
+      const pool = createDb(url);
+      pool.$client.on("error", () => {});
+      const a = await prepared(r, 1, pool);
+      let armed = true;
+      pool.$client.on("acquire", (client) => {
+        const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+        const { processID } = client as unknown as { processID: number };
+        Object.assign(client, {
+          query: async (...args: unknown[]) => {
+            const [q] = args as [string | { text: string }];
+            if (armed && (typeof q === "string" ? q : q.text).includes(statement)) {
+              armed = false;
+              await db.execute(sql`select pg_terminate_backend(${processID}::int, 5000)`);
+            }
+            return query(...args);
+          },
+        });
+      });
+      const err = await a.dispatch().catch((e) => e);
+      expect(armed).toBe(false);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(DispatchRefused);
+      expect((await attempts(r)).map((x) => x.state)).toEqual(["prepared"]);
+      expect(a.journal.attempts.get(a.id)?.state).toBe("prepared");
+      // The pool still works, and holds nothing back: `end` waits for every client checked out.
+      expect((await a.dispatch()).state).toBe("dispatched");
+      expect(pool.$client.totalCount).toBe(pool.$client.idleCount);
+      await pool.$client.end();
+    },
+    30_000,
+  );
+
+  it("a refused dispatch gives its connection back", async () => {
+    const r = await requested(manyCases(1));
+    await running(r);
+    const pool = createDb(url);
+    const a = await prepared(r, 1, pool);
+    await cancelRehearsal(db, r.orgId, r.id, { now: at(1) });
+    await expect(a.dispatch()).rejects.toBeInstanceOf(DispatchRefused);
+    expect([pool.$client.totalCount, pool.$client.idleCount]).toEqual([1, 1]);
+    await pool.$client.end();
   }, 30_000);
 
   /** A report without what a second run of the same plan may differ in: its own generated ids. */
@@ -492,7 +540,7 @@ describe.skipIf(!process.env.DB_TESTS)("a rehearsal's concurrent lanes", () => {
       { db: flaky, teardown: async (id) => void torn.push(id) },
     );
     const ran = await runRehearsalJob(r.data, ctx).catch((err) => err as Error);
-    // Not awaited: drizzle leaks a client whose `begin` failed, and `end` would wait for it.
+    // Not awaited: the other transactions are drizzle's, which leaks a client whose `begin` failed.
     void flaky.$client.end();
     // Whatever became of the worker, every effect is an attempt the journal has as sent.
     expect(world.effects.length).toBeLessThanOrEqual((await sent(r)).length);
