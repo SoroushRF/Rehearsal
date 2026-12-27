@@ -44,6 +44,7 @@ import type { Db } from "./index";
 import { isLegalTransition } from "./journal";
 import { loadRegistry } from "./precedents";
 import {
+  type ContainerSetLock,
   clearContainerSetDirty,
   DEFAULT_CONTAINER_SET,
   dirtyMarkOn,
@@ -491,6 +492,24 @@ export async function runRehearsalJob(
   data: unknown,
   ctx: RehearsalRunContext,
 ): Promise<RehearsalRunResult> {
+  const held: { lock: ContainerSetLock } = { lock: null };
+  let result: RehearsalRunResult | undefined;
+  try {
+    // Await the whole job, including finish's verification and teardown, before unlocking.
+    result = await runJob(data, ctx, held);
+    return result;
+  } finally {
+    await held.lock?.release().catch((err) => {
+      if (result) throw err; // never replace the job's own error
+    });
+  }
+}
+
+async function runJob(
+  data: unknown,
+  ctx: RehearsalRunContext,
+  held: { lock: ContainerSetLock },
+): Promise<RehearsalRunResult> {
   const parsed = ExecutionRehearsalJob.safeParse(data);
   if (!parsed.success) return { kind: "skipped", reason: "malformed rehearsal job" };
   const job = parsed.data;
@@ -519,6 +538,7 @@ export async function runRehearsalJob(
   }
   const startedAt = now().toISOString();
   let notFromEvidence: string[] = [];
+  let marked = false;
 
   const finish = async (
     state: "completed" | "failed" | "cancelled",
@@ -589,29 +609,14 @@ export async function runRehearsalJob(
     }
     // A send whose outcome is unknown keeps the tenant for reads: the sweeper reconciles it and
     // tears down only once nothing is in flight (or hands it to an operator).
-    if (inFlight.length > 0) {
-      await releaseSet();
-      return {
-        kind: "ran",
-        state: (ended as "completed" | "failed" | "cancelled") ?? state,
-        report,
-      };
+    if (inFlight.length === 0) {
+      await ctx
+        .teardown(id, (ended as "completed" | "failed" | "cancelled") ?? state)
+        .then(() => markRehearsalTornDown(ctx.db, orgId, id, now()))
+        .catch(() => {}); // a failed teardown leaves the tenant for T3.16's sweeper
     }
-    await ctx
-      .teardown(id, (ended as "completed" | "failed" | "cancelled") ?? state)
-      .then(() => markRehearsalTornDown(ctx.db, orgId, id, now()))
-      .catch(() => {}); // a failed teardown leaves the tenant for T3.16's sweeper
-    await releaseSet();
-    return { kind: "ran", state: (ended as "completed" | "failed" | "cancelled") ?? state, report };
-  };
-  let setLock: { release: () => Promise<void> } | null = null;
-  let marked = false;
-  /**
-   * Confirmed cleanup, then the set is free. Catalog v1 sets no container-wide fault (a
-   * container-wide scenario is refused before anything is injected), so there is nothing beyond
-   * the tenant to undo, and the mark is cleared as soon as the run has stopped sending.
-   */
-  const releaseSet = async () => {
+    // Only finish confirms cleanup: catalog v1 has no container-wide fault, and the run has
+    // stopped sending. On an exception leave the mark for the sweeper or operator.
     if (marked) {
       await clearContainerSetDirty(
         ctx.db,
@@ -619,10 +624,8 @@ export async function runRehearsalJob(
         "runner: no container-wide fault (catalog v1)",
         now(),
       );
-      marked = false;
     }
-    await setLock?.release();
-    setLock = null;
+    return { kind: "ran", state: (ended as "completed" | "failed" | "cancelled") ?? state, report };
   };
 
   // The exact stored plan, as bound: never actions from a caller, never a silent revision.
@@ -678,10 +681,10 @@ export async function runRehearsalJob(
   }
   // One challenge per container set at a time; unchallenged runs share it (decision 0013 §3).
   const set = ctx.containerSet ?? DEFAULT_CONTAINER_SET;
-  setLock = await holdContainerSet(ctx.db, set, challenged ? "exclusive" : "shared", {
+  held.lock = await holdContainerSet(ctx.db, set, challenged ? "exclusive" : "shared", {
     waitMs: ctx.setWaitMs ?? 10 * 60_000,
   });
-  if (!setLock) {
+  if (!held.lock) {
     return finish("failed", `container set ${set} stayed busy`, null, null);
   }
   const dirty = await dirtyMarkOn(ctx.db, set, id);

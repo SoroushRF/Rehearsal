@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { PlanManifest, RehearsalScenarioId } from "@rehearsal/contracts";
+import * as core from "@rehearsal/core";
 import {
   type BillingPolicy,
   challengeOperations,
@@ -17,21 +18,27 @@ import {
 } from "@rehearsal/testkit";
 import { and, eq, sql } from "drizzle-orm";
 import type { PgBoss } from "pg-boss";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import policy from "../../../scenarios/billing/policy.v1.json" with { type: "json" };
 import policyV3 from "../../../scenarios/billing/policy.v3.json" with { type: "json" };
 import {
+  cancelRehearsal,
   createDb,
+  dirtyMarkOn,
   holdContainerSet,
   loadRehearsal,
   markContainerSetDirty,
   migrateDb,
   type RehearsalRunContext,
+  rehearsalReportsFor,
   requestRehearsal,
   runRehearsalJob,
   schema,
   startQueue,
+  sweepRehearsals,
 } from "../src";
+import * as sets from "../src/rehearsal-sets";
+import * as rehearsals from "../src/rehearsals";
 
 const POLICIES = [policy, policyV3] as unknown as BillingPolicy[];
 const START = "2026-10-01T12:00:00.000Z";
@@ -346,6 +353,171 @@ describe.skipIf(!process.env.DB_TESTS)("challenged rehearsals (T3.16, real Postg
     }
     const free = await ran("phantom_membership", { containerSet: set });
     expect(free.result).toMatchObject({ kind: "ran", state: "completed" });
+  }, 30_000);
+
+  // Even on a regression, give back a leaked client after the assertions so pool.end() can finish.
+  function watchSet() {
+    const hold = vi.spyOn(sets, "holdContainerSet");
+    onTestFinished(async () => {
+      const results = [...hold.mock.results];
+      vi.restoreAllMocks();
+      for (const result of results) {
+        if (result.type === "return") await (await result.value)?.release();
+      }
+    });
+    return { containerSet: `set_${randomUUID()}`, hold };
+  }
+
+  async function expectReusable(containerSet: string) {
+    expect.soft(db.$client.totalCount - db.$client.idleCount).toBe(0);
+    const next = await ran("phantom_membership", { containerSet, setWaitMs: 50 });
+    const stored = await loadRehearsal(db, next.r.orgId, next.r.id);
+    expect(stored?.events.find((e) => e.state === "failed")?.detail).toBeUndefined();
+    expect(next.result).toMatchObject({ kind: "ran", state: "completed" });
+    expect(db.$client.totalCount - db.$client.idleCount).toBe(0);
+  }
+
+  function sweep(ctx: RehearsalRunContext, orgId: string) {
+    return sweepRehearsals({
+      ...ctx,
+      orgIds: [orgId],
+      now: new Date(Date.parse(START) + 600_001),
+      leaseMs: 600_000,
+      handOffAfterMs: 3_600_000,
+      readers: async () => null,
+    });
+  }
+
+  it("releases the shared set lock when provisioning throws", async () => {
+    const { containerSet, hold } = watchSet();
+    const r = await requested("clean");
+    const failure = new Error("seed connection lost");
+    const { ctx, torn } = context(r, worldFromManifest(r.manifest.observations), "clean", {
+      containerSet,
+      provision: async () => {
+        const lock = await hold.mock.results[0]?.value;
+        if (!lock) throw new Error("provisioning without the lock");
+        const release = lock.release;
+        vi.spyOn(lock, "release").mockImplementationOnce(async () => {
+          await release();
+          throw new Error("secondary cleanup failure");
+        });
+        throw failure;
+      },
+    });
+    await expect(runRehearsalJob(r.data, ctx)).rejects.toBe(failure);
+    expect(await loadRehearsal(db, r.orgId, r.id)).toMatchObject({
+      state: "provisioning",
+      tornDown: false,
+    });
+    expect(await rehearsalReportsFor(db, r.orgId, r.planId)).toEqual([]);
+    expect(await dirtyMarkOn(db, containerSet)).toBeNull();
+    expect(await sweep(ctx, r.orgId)).toMatchObject({ expired: [r.id], tornDown: [r.id] });
+    expect(torn).toEqual([r.id]);
+    expect(await rehearsalReportsFor(db, r.orgId, r.planId)).toMatchObject([{ state: "failed" }]);
+    await expectReusable(containerSet);
+  }, 30_000);
+
+  it("releases the exclusive set lock when cancellation interrupts step results", async () => {
+    const { containerSet } = watchSet();
+    const r = await requested("phantom_membership");
+    const { ctx, torn } = context(
+      r,
+      worldFromManifest(r.manifest.observations),
+      "phantom_membership",
+      { containerSet },
+    );
+    const record = rehearsals.recordRehearsalStepResult;
+    vi.spyOn(rehearsals, "recordRehearsalStepResult")
+      .mockImplementationOnce(record)
+      .mockImplementationOnce(async (...args) => {
+        expect(await cancelRehearsal(db, r.orgId, r.id, { now: new Date(START) })).toBe(
+          "cancelled",
+        );
+        return record(...args);
+      });
+    await expect(runRehearsalJob(r.data, ctx)).rejects.toThrow(
+      /is cancelled; it takes no step results/,
+    );
+    expect(await loadRehearsal(db, r.orgId, r.id)).toMatchObject({
+      state: "cancelled",
+      tornDown: false,
+    });
+    expect(await rehearsalReportsFor(db, r.orgId, r.planId)).toEqual([]);
+    expect(await dirtyMarkOn(db, containerSet)).toMatchObject({ rehearsalId: r.id });
+    expect(await sweep(ctx, r.orgId)).toMatchObject({ expired: [], tornDown: [r.id] });
+    expect(torn).toEqual([r.id]);
+    expect(await rehearsalReportsFor(db, r.orgId, r.planId)).toMatchObject([
+      { state: "cancelled" },
+    ]);
+    await expectReusable(containerSet);
+  }, 30_000);
+
+  it("releases the exclusive set lock even when clearing the dirty mark fails", async () => {
+    const { containerSet } = watchSet();
+    const r = await requested("phantom_membership");
+    const { ctx, torn } = context(
+      r,
+      worldFromManifest(r.manifest.observations),
+      "phantom_membership",
+      { containerSet },
+    );
+    const failure = new Error("dirty mark update failed");
+    vi.spyOn(sets, "clearContainerSetDirty").mockRejectedValueOnce(failure);
+    await expect(runRehearsalJob(r.data, ctx)).rejects.toBe(failure);
+    expect(await loadRehearsal(db, r.orgId, r.id)).toMatchObject({
+      state: "completed",
+      tornDown: true,
+    });
+    expect(torn).toEqual([r.id]);
+    expect(await rehearsalReportsFor(db, r.orgId, r.planId)).toMatchObject([
+      { state: "completed" },
+    ]);
+    expect(await dirtyMarkOn(db, containerSet)).toMatchObject({ rehearsalId: r.id });
+    const refused = await ran("phantom_membership", { containerSet, setWaitMs: 50 });
+    const stored = await loadRehearsal(db, refused.r.orgId, refused.r.id);
+    expect.soft(stored?.events.find((e) => e.state === "failed")?.detail).toMatch(/marked dirty/);
+    await sets.clearContainerSetDirty(
+      db,
+      r.id,
+      "operator: confirmed catalog v1 cleanup",
+      new Date(START),
+    );
+    await expectReusable(containerSet);
+  }, 30_000);
+
+  it("keeps the set lock until every lane settles even if a lane rejects", async () => {
+    const { containerSet } = watchSet();
+    const execute = core.executeRehearsal;
+    let otherLaneActive = false;
+    let finishedEarly = false;
+    vi.spyOn(core, "executeRehearsal").mockImplementationOnce((job, deps) =>
+      execute(job, { ...deps, caseConcurrency: 2 }).finally(() => {
+        finishedEarly = otherLaneActive;
+      }),
+    );
+    let wake!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    const { result } = await ran("clean", {
+      containerSet,
+      guard: async () => {
+        if (otherLaneActive) {
+          wake();
+          // A rejection without an Error escapes runAction's error handler.
+          return Promise.reject();
+        }
+        otherLaneActive = true;
+        await bothStarted;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        otherLaneActive = false;
+        return null;
+      },
+    });
+    expect(result).toMatchObject({ kind: "ran", state: "failed" });
+    expect(finishedEarly).toBe(false);
+    await expectReusable(containerSet);
   }, 30_000);
 
   it("while a set is marked dirty, every rehearsal on it is refused", async () => {
