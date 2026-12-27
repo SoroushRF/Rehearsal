@@ -148,10 +148,24 @@ export function buildApp(
         req.headers.accept?.includes("text/html") &&
         !/^\/(api|internal)(\/|$)/.test(path);
       return navigation
-        ? reply.sendFile("index.html")
+        ? reply.sendFile(pageFile(root, req.url))
         : reply.code(404).send({ error: "not_found" });
     });
+    app.get("/", (req, reply) => reply.sendFile(pageFile(root, req.url)));
   }
 
   return app;
+}
+
+/**
+ * The built page that starts an address fastest: the landing page as static markup, or the page
+ * that already names the replay's code. The same choice as `routeFor` in apps/web/src/route.ts.
+ * index.html can show every address, so it stands in when the others weren't built.
+ */
+export function pageFile(root: string, address: string): string {
+  const { pathname, searchParams } = new URL(address, "http://localhost");
+  let page = "index.html";
+  if (searchParams.has("replay")) page = "replay.html";
+  else if (pathname === "/" && !searchParams.has("bundle")) page = "landing.html";
+  return existsSync(`${root}/${page}`) ? page : "index.html";
 }
