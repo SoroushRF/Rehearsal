@@ -20,6 +20,10 @@ are off so simulator restarts and extra deployments are deliberate. Each role ha
 own explicit environment; never attach an operator or model-key environment group to
 all services. Postgres rejects external connections.
 
+The executor and the rehearsal worker each hold one extra Postgres connection to `LISTEN`
+for new jobs. Keep their `DATABASE_URL` direct: LISTEN doesn't work through a
+transaction-mode pooler, and jobs would wait for the 2 s poll again.
+
 1. Create a Blueprint from this repository and select the reviewed deployment branch.
 2. Supply Clerk's publishable key to the API build and IAM, and its secret to IAM only.
    `CLERK_AUTHORIZED_PARTIES` must contain the public API/web origin. The API and workers

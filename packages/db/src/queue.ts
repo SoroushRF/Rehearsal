@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { fromDrizzle, PgBoss } from "pg-boss";
+import { fromDrizzle, type JobWithMetadata, PgBoss } from "pg-boss";
 import { z } from "zod";
 import type { Db } from "./index";
 import { withOrgWorlds } from "./org-world-lock";
@@ -29,6 +29,7 @@ export const APPLY_QUEUE_OPTIONS = {
   retryBackoff: true,
   retryDelayMax: 300,
   expireInSeconds: 1800,
+  notify: true, // a committed send wakes a listening worker (`workQueue`)
 } as const;
 
 export const PLAN_QUEUE = "plan";
@@ -117,13 +118,24 @@ export const REHEARSAL_QUEUE_OPTIONS = {
   retryBackoff: true,
   retryDelayMax: 300,
   expireInSeconds: 900,
+  notify: true,
 } as const;
 
-/** pg-boss keeps its tables in its own `pgboss` schema in the same database. */
-export async function startQueue(url = process.env.DATABASE_URL): Promise<PgBoss> {
+/**
+ * pg-boss keeps its tables in its own `pgboss` schema in the same database. `listen` is for a
+ * process that works a `notify` queue: it holds one more connection, for LISTEN, which needs a
+ * direct (or session-pooled) DATABASE_URL. Sending needs no listener.
+ */
+export async function startQueue(
+  url = process.env.DATABASE_URL,
+  opts: { listen?: boolean } = {},
+): Promise<PgBoss> {
   if (!url) throw new Error("DATABASE_URL is not set");
-  const boss = new PgBoss(url);
+  const boss = new PgBoss({ connectionString: url, useListenNotify: opts.listen ?? false });
   boss.on("error", (err) => console.error("pg-boss error", err));
+  // A failed first LISTEN is only a warning: the worker keeps polling. The message alone: a
+  // warning's data can hold SQL with its values.
+  boss.on("warning", ({ message }) => console.warn("pg-boss warning", message));
   await boss.start();
   await boss.createQueue(APPLY_QUEUE, APPLY_QUEUE_OPTIONS);
   // createQueue leaves an existing queue's settings alone; apply ours either way.
@@ -135,6 +147,54 @@ export async function startQueue(url = process.env.DATABASE_URL): Promise<PgBoss
   await boss.createQueue(REHEARSAL_QUEUE, REHEARSAL_QUEUE_OPTIONS);
   await boss.updateQueue(REHEARSAL_QUEUE, REHEARSAL_QUEUE_OPTIONS);
   return boss;
+}
+
+/**
+ * Work a queue, one job at a time. A NOTIFY only says when to look: claiming is the same locking
+ * fetch. Two things keep it from ever being slower than polling: the 2 s poll stays (pg-boss would
+ * relax it to 30 s while listening), and the worker looks again right after each job, because one
+ * wake-up can cover several. On an empty queue that is one extra fetch, then the poll.
+ */
+export async function workQueue(
+  boss: PgBoss,
+  queue: string,
+  handle: (job: JobWithMetadata<unknown>) => Promise<void>,
+): Promise<string> {
+  const workId: string = await boss.work(
+    queue,
+    { batchSize: 1, includeMetadata: true, notifyPollingIntervalSeconds: 2 },
+    async ([job]: JobWithMetadata<unknown>[]) => {
+      if (!job) return;
+      try {
+        await handle(job);
+      } finally {
+        boss.notifyWorker(workId);
+      }
+    },
+  );
+  return workId;
+}
+
+/**
+ * Drain a listening worker on SIGTERM: claim nothing new, let the running job finish (up to
+ * `timeout`), close. pg-boss's own stop closes the LISTEN connection first and waits for the server
+ * to confirm. If that connection has gone silent it would wait on while the worker kept claiming,
+ * so the worker stops first here, and once it has drained a stuck close gets `closeMs`, no more.
+ * It always returns within `timeout + closeMs` (Render kills the process at 180 s). A job still
+ * running then is cut off like in a crash: it is retried once it expires.
+ */
+export async function stopWorker(
+  boss: PgBoss,
+  queue: string,
+  { timeout = 120_000, closeMs = 5_000 } = {},
+): Promise<void> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref());
+  const drained = boss.offWork(queue);
+  await Promise.race([
+    boss.stop({ graceful: true, timeout }),
+    drained.then(() => wait(closeMs)),
+    wait(timeout + closeMs),
+  ]);
 }
 
 type DrizzleTx = Parameters<typeof fromDrizzle>[0];

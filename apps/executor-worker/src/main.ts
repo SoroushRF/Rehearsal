@@ -1,4 +1,12 @@
-import { APPLY_QUEUE, ApplyJob, createDb, reapStuckRuns, startQueue } from "@rehearsal/db";
+import {
+  APPLY_QUEUE,
+  ApplyJob,
+  createDb,
+  reapStuckRuns,
+  startQueue,
+  stopWorker,
+  workQueue,
+} from "@rehearsal/db";
 import { iamClientViolations } from "@rehearsal/iam/boot";
 import {
   primeTokens,
@@ -119,10 +127,9 @@ function orgContext(data: unknown): WorkerContext {
   return found;
 }
 
-const boss = await startQueue();
+const boss = await startQueue(undefined, { listen: true });
 // One job at a time per worker: a run holds its plan's lock, and runs of one plan serialize anyway.
-await boss.work(APPLY_QUEUE, { batchSize: 1, includeMetadata: true }, async ([job]) => {
-  if (!job) return;
+await workQueue(boss, APPLY_QUEUE, async (job) => {
   // The job's own stored limit, not today's queue setting: queued jobs keep the limit they had.
   const result = await handleApplyJob(job.data, orgContext(job.data), {
     retryCount: job.retryCount,
@@ -164,7 +171,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     // Let the active run finish (it is bounded by retries and timeouts); if it can't, the journal
     // keeps it safe and the job is retried.
     try {
-      await boss.stop({ graceful: true, timeout: 120_000 });
+      await stopWorker(boss, APPLY_QUEUE);
     } catch (err) {
       console.error("pg-boss stop failed", err);
     }
