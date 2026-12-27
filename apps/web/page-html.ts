@@ -10,7 +10,7 @@ const LANDING = fileURLToPath(new URL("./src/landing/Landing.tsx", import.meta.u
 /**
  * Makes one HTML file per page from the built index.html (`PAGE_FILE`):
  *
- *   landing.html  the `Landing` component as static markup, without a script
+ *   landing.html  the `Landing` component as static markup; its only script prefetches the others
  *   replay.html   index.html, and it already names the replay page's chunks
  *   index.html    the same for the app
  *
@@ -32,7 +32,7 @@ export function pageHtml(): Plugin {
       this.emitFile({
         type: "asset",
         fileName: PAGE_FILE.landing,
-        source: staticPage(html, landing),
+        source: staticPage(html, landing, bundle),
       });
       this.emitFile({
         type: "asset",
@@ -53,27 +53,54 @@ export function pageHtml(): Plugin {
   };
 }
 
-function staticPage(html: string, body: string): string {
+function staticPage(html: string, body: string, bundle: Rolldown.OutputBundle): string {
   let page = replaceOnce(html, /<title>[^<]*<\/title>/, `<title>${LANDING_TITLE}</title>`);
   page = replaceOnce(page, /<div id="root"><\/div>/, `<div id="root">${body}</div>`);
   page = page.replace(/\s*<link rel="modulepreload"[^>]*>/g, "");
-  return replaceOnce(page, /\s*<script type="module"[^>]*><\/script>/, "");
+  return replaceOnce(page, /<script type="module"[^>]*><\/script>/, prefetch(html, bundle));
+}
+
+/**
+ * The page exists to be left through one of its two links, so it fetches their code while someone
+ * reads. Only after its own CSS and fonts, which it would otherwise compete with. `load` alone is
+ * too early: it can fire before the first layout asks for the fonts, so this lays out first.
+ */
+function prefetch(html: string, bundle: Rolldown.OutputBundle): string {
+  const entry = [...html.matchAll(/"\/(assets\/[^"]+\.js)"/g)].map((m) => m[1]);
+  const pages = [...chunks(html, bundle, "replay"), ...chunks(html, bundle, "app")];
+  const files = [...new Set([...entry, ...pages])].map((f) => `/${f}`);
+  return `<script>
+      addEventListener("load", async () => {
+        if (navigator.connection?.saveData || !document.body.offsetHeight) return;
+        await document.fonts.ready;
+        for (const href of ${JSON.stringify(files)}) {
+          const link = { rel: "prefetch", as: "script", crossOrigin: "", href };
+          document.head.append(Object.assign(document.createElement("link"), link));
+        }
+      });
+    </script>`;
 }
 
 function preload(html: string, bundle: Rolldown.OutputBundle, page: Route): string {
+  const links = chunks(html, bundle, page).map(
+    (f) => `  <link rel="modulepreload" crossorigin href="/${f}">`,
+  );
+  return replaceOnce(html, /<\/head>/, `${links.join("\n  ")}\n  </head>`);
+}
+
+/** Everything a page imports, except what the HTML already names. */
+function chunks(html: string, bundle: Rolldown.OutputBundle, page: Route): string[] {
   const entry = Object.values(bundle).find(
     (c) => c.type === "chunk" && c.facadeModuleId?.endsWith(`/src/pages/${page}.tsx`),
   );
   if (!entry) throw new Error(`the build has no chunk for the ${page} page`);
-  // Everything the page imports, except what the HTML already names.
   const files = new Set([entry.fileName]);
   for (const file of files) {
     const chunk = bundle[file];
     if (chunk?.type !== "chunk") continue;
     for (const f of chunk.imports) if (!html.includes(`"/${f}"`)) files.add(f);
   }
-  const links = [...files].map((f) => `<link rel="modulepreload" crossorigin href="/${f}">\n  `);
-  return replaceOnce(html, /<\/head>/, `  ${links.join("  ")}</head>`);
+  return [...files];
 }
 
 /** Fails the build instead of shipping a page that silently missed a step. */

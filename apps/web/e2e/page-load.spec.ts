@@ -36,6 +36,25 @@ test("the HTML names the page's code, so it loads beside the entry script", asyn
   }
 });
 
+test("the landing page fetches the next pages' code after it has loaded, and runs none", async ({
+  page,
+}) => {
+  const chunks = pageChunks(page);
+  const beforeFonts: string[] = [];
+  let fonts = 0;
+  await page.route("**/*.woff2", async (r) => {
+    await new Promise((done) => setTimeout(done, 500));
+    fonts++;
+    beforeFonts.push(...chunks);
+    await r.continue();
+  });
+  await page.goto("/");
+  await expect.poll(() => [...chunks].sort()).toEqual(["app", "replay"]);
+  expect(fonts).toBeGreaterThan(0);
+  expect(beforeFonts).toEqual([]);
+  expect(await page.locator('script[src], link[rel="modulepreload"]').count()).toBe(0);
+});
+
 test("the landing page is whole without JavaScript, and its keyboard path works", async ({
   browser,
 }) => {
